@@ -2,10 +2,9 @@
   "manifest_version": 3,
   "name": "SlimVid — Сжатие и сохранение видео",
   "short_name": "SlimVid",
-  "version": "1.1.0",
-  "description": "Локальное сжатие видео перетаскиванием, автосжатие при отправке на сайты и сохранение видео с любых страниц по горячей клавише.",
+  "version": "1.2.0",
+  "description": "Локальное сжатие видео, автокопирование в буфер (⌘V), автосжатие при отправке на сайты и сохранение видео с любых страниц.",
   "permissions": [
-    "sidePanel",
     "notifications",
     "storage",
     "tabs",
@@ -17,15 +16,13 @@
   ],
   "action": {
     "default_title": "SlimVid — Сжать или скачать видео",
+    "default_popup": "panel.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
-  },
-  "side_panel": {
-    "default_path": "panel.html"
   },
   "background": {
     "service_worker": "background.js"

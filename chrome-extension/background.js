@@ -9,6 +9,7 @@ const DEFAULT_SETTINGS = {
   selectedPreset: "balanced",
   autoCompressAfterDownload: false,
   autoCompressUploads: true,
+  autoCopyToClipboard: true,
   excludedHosts: []
 };
 
@@ -56,17 +57,20 @@ function uint8ArrayToBase64(bytes) {
   return btoa(binary);
 }
 
-// MARK: - Side Panel & Context Menus
+// MARK: - Context Menus & Bridge Settings Sync
+
+async function syncAutoCopySettingToBridge() {
+  const settings = await getSettings();
+  try {
+    await bridgeFetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ autoCopyToClipboard: Boolean(settings.autoCopyToClipboard) })
+    });
+  } catch (_e) {}
+}
 
 async function setupExtension() {
-  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
-    try {
-      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
-    } catch (err) {
-      console.warn("SlimVid: sidePanel behavior error:", err);
-    }
-  }
-
   if (chrome.contextMenus) {
     chrome.contextMenus.removeAll(() => {
       chrome.contextMenus.create({
@@ -81,7 +85,14 @@ async function setupExtension() {
       });
     });
   }
+  syncAutoCopySettingToBridge();
 }
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.autoCopyToClipboard) {
+    syncAutoCopySettingToBridge();
+  }
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS), (existing) => {
@@ -301,15 +312,17 @@ async function watchJobWithInPageUpdates(jobId, tabId, showInPageCard) {
 
       if (job.status === "downloaded") {
         const size = job.originalSizeText ? ` (${job.originalSizeText})` : "";
+        const copiedNote = job.autoCopied ? " · уже в буфере (⌘V)" : "";
         showNotification(
           "Видео скачано",
-          `Сохранено в Downloads: ${job.outputFileName || job.fileName}${size}`
+          `${job.outputFileName || job.fileName}${size}${copiedNote}`
         );
         return;
       }
 
       if (job.status === "completed") {
-        const msg = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})`;
+        const copiedNote = job.autoCopied ? " · уже в буфере (⌘V)" : "";
+        const msg = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})${copiedNote}`;
         showNotification(`Скачано и сжато: ${job.outputFileName || job.fileName}`, msg);
         return;
       }

@@ -165,6 +165,12 @@ final class LocalHTTPServer: @unchecked Sendable {
         case ("POST", "/api/download"):
             handleWebDownload(fd: fd, request: parsed, corsOrigin: corsOrigin)
 
+        case ("POST", "/api/settings"):
+            handleSettingsUpdate(fd: fd, request: parsed, corsOrigin: corsOrigin)
+
+        case ("POST", "/api/pick-files"):
+            handlePickLocalFiles(fd: fd, request: parsed, corsOrigin: corsOrigin)
+
         case ("POST", "/api/upload/init"):
             handleChunkedUploadInit(fd: fd, request: parsed, corsOrigin: corsOrigin)
 
@@ -199,6 +205,31 @@ final class LocalHTTPServer: @unchecked Sendable {
             fputs("[SlimVidBridge] POST /api/download -> 400 error=\(error.localizedDescription)\n", stderr)
             fflush(stderr)
             sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
+        }
+    }
+
+    private func handleSettingsUpdate(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        guard let bodyData = readBoundedBody(fd: fd, request: request, maxBytes: 65_536),
+              let dto = try? JSONDecoder().decode(BridgeSettingsDTO.self, from: bodyData) else {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: #"{"error":"Invalid settings payload"}"#, corsOrigin: corsOrigin)
+            return
+        }
+        let updated = state.updateSettings(dto)
+        sendJSON(fd: fd, status: 200, statusText: "OK", encodable: updated, corsOrigin: corsOrigin)
+    }
+
+    private func handlePickLocalFiles(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        let bodyData = readBoundedBody(fd: fd, request: request, maxBytes: 65_536)
+        let reqDTO = bodyData.flatMap { try? JSONDecoder().decode(PickFilesRequestDTO.self, from: $0) }
+        let preset = CompressionPreset(rawValue: reqDTO?.preset ?? "") ?? .balanced
+
+        // Respond immediately and run macOS NSOpenPanel asynchronously so Chrome popup doesn't block or time out.
+        sendJSON(fd: fd, status: 202, statusText: "Accepted", body: #"{"ok":true}"#, corsOrigin: corsOrigin)
+
+        DispatchQueue.global(qos: .userInitiated).async { [state] in
+            let urls = MacOSActions.pickLocalVideoFiles()
+            guard !urls.isEmpty else { return }
+            _ = try? state.enqueueLocalFilesFromDisk(urls: urls, preset: preset)
         }
     }
 

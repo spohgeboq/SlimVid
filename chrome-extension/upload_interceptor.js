@@ -447,8 +447,8 @@
 
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
-      copyBtn.className = "btn";
-      copyBtn.textContent = "Копировать ⌘V";
+      copyBtn.className = "btn" + (job.autoCopied ? " btn-copied" : "");
+      copyBtn.textContent = job.autoCopied ? "✓ В буфере ⌘V" : "Копировать ⌘V";
       copyBtn.addEventListener("click", () => {
         chrome.runtime.sendMessage({ type: "INPAGE_JOB_ACTION", jobId: job.id, action: "copy" }, (r) => {
           if (r && r.ok) {

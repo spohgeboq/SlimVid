@@ -26,6 +26,7 @@ struct BridgeJobDTO: Codable, Sendable {
     let outputFileName: String?
     let outputPath: String?
     let canCompress: Bool
+    let autoCopied: Bool
     let errorMessage: String?
     let createdAt: Double
 }
@@ -38,9 +39,18 @@ struct BridgeHealthDTO: Codable, Sendable {
     let ffmpegPath: String?
     let ytDlpReady: Bool
     let ytDlpVersion: String?
+    let autoCopyToClipboard: Bool
     let outputDirectory: String
     let activeJobs: Int
     let error: String?
+}
+
+struct BridgeSettingsDTO: Decodable, Sendable {
+    let autoCopyToClipboard: Bool?
+}
+
+struct PickFilesRequestDTO: Decodable, Sendable {
+    let preset: String?
 }
 
 struct DownloadRequestDTO: Decodable, Sendable {
@@ -187,6 +197,7 @@ private final class BridgeJobRecord: @unchecked Sendable {
     let directVideoURLs: [String]
     let autoCompressAfterDownload: Bool
     let saveToDownloads: Bool
+    let saveBesideInput: Bool
     let uploadTempURL: URL?
     var downloadedFileURL: URL?
     var preset: CompressionPreset
@@ -201,6 +212,7 @@ private final class BridgeJobRecord: @unchecked Sendable {
     var downloadSpeedText: String?
     var downloadedSizeBytes: Int64?
     var result: CompressionResult?
+    var autoCopied: Bool = false
     var errorMessage: String?
     var task: Task<Void, Never>?
 
@@ -211,6 +223,7 @@ private final class BridgeJobRecord: @unchecked Sendable {
         uploadTempURL: URL?,
         preset: CompressionPreset,
         saveToDownloads: Bool = true,
+        saveBesideInput: Bool = false,
         sourceURL: String? = nil,
         referer: String? = nil,
         pageTitle: String? = nil,
@@ -223,6 +236,7 @@ private final class BridgeJobRecord: @unchecked Sendable {
         self.uploadTempURL = uploadTempURL
         self.preset = preset
         self.saveToDownloads = saveToDownloads
+        self.saveBesideInput = saveBesideInput
         self.sourceURL = sourceURL
         self.referer = referer
         self.pageTitle = pageTitle
@@ -280,6 +294,7 @@ private final class BridgeJobRecord: @unchecked Sendable {
             outputFileName: outputURL?.lastPathComponent,
             outputPath: outputURL?.path(percentEncoded: false),
             canCompress: canCompressNow,
+            autoCopied: autoCopied,
             errorMessage: errorMessage,
             createdAt: createdAt
         )
@@ -303,6 +318,7 @@ final class BridgeState: @unchecked Sendable {
     private var binaryError: String?
     private var ytDlpReady: Bool = false
     private var ytDlpVersion: String?
+    private var autoCopyToClipboard: Bool = true
     private var jobs: [BridgeJobRecord] = []
     private var runningIDs: Set<UUID> = []
     private var uploadSessions: [UUID: ChunkedUploadSession] = [:]
@@ -325,7 +341,51 @@ final class BridgeState: @unchecked Sendable {
         try? fm.createDirectory(at: downloadsStagingDirectory, withIntermediateDirectories: true)
         try? fm.createDirectory(at: interceptDirectory, withIntermediateDirectories: true)
 
+        if UserDefaults.standard.object(forKey: "SlimVidBridge.autoCopyToClipboard") != nil {
+            self.autoCopyToClipboard = UserDefaults.standard.bool(forKey: "SlimVidBridge.autoCopyToClipboard")
+        }
+
         refreshBinaries()
+    }
+
+    func updateSettings(_ dto: BridgeSettingsDTO) -> BridgeHealthDTO {
+        if let autoCopy = dto.autoCopyToClipboard {
+            lock.withLock {
+                self.autoCopyToClipboard = autoCopy
+            }
+            UserDefaults.standard.set(autoCopy, forKey: "SlimVidBridge.autoCopyToClipboard")
+        }
+        return healthDTO()
+    }
+
+    func enqueueLocalFilesFromDisk(urls: [URL], preset: CompressionPreset) throws -> [BridgeJobDTO] {
+        if lock.withLock({ binaries == nil }) {
+            refreshBinaries()
+        }
+        guard lock.withLock({ binaries != nil }) else {
+            throw SlimVidError.binariesNotFound(searchedPaths: FFmpegLocator.defaultCandidateDirectories)
+        }
+
+        var created: [BridgeJobDTO] = []
+        for url in urls where SupportedVideoFormats.isSupported(url: url) {
+            let record = BridgeJobRecord(
+                id: UUID(),
+                kind: "compress",
+                originalFileName: url.lastPathComponent,
+                uploadTempURL: url,
+                preset: preset,
+                saveToDownloads: false,
+                saveBesideInput: true
+            )
+            let dto = lock.withLock { () -> BridgeJobDTO in
+                jobs.append(record)
+                return record.toDTO()
+            }
+            created.append(dto)
+            broadcastJob(dto)
+        }
+        scheduleNextJobs()
+        return created
     }
 
     func refreshBinaries() {
@@ -366,12 +426,13 @@ final class BridgeState: @unchecked Sendable {
             let activeCount = jobs.filter { Self.isActiveStatus($0.status) }.count
             return BridgeHealthDTO(
                 ok: true,
-                version: "1.1.0",
+                version: "1.2.0",
                 ffmpegReady: binaries != nil,
                 ffmpegVersion: ffmpegVersion,
                 ffmpegPath: binaries?.ffmpegURL.path(percentEncoded: false),
                 ytDlpReady: ytDlpReady,
                 ytDlpVersion: ytDlpVersion,
+                autoCopyToClipboard: autoCopyToClipboard,
                 outputDirectory: outputDirectory.path(percentEncoded: false),
                 activeJobs: activeCount,
                 error: binaryError
@@ -595,7 +656,9 @@ final class BridgeState: @unchecked Sendable {
             let t = record.task
             record.task = nil
             runningIDs.remove(uuid)
-            return (record.toDTO(), t, record.uploadTempURL)
+            // Never delete original user files picked directly from disk!
+            let removable = record.saveBesideInput ? nil : record.uploadTempURL
+            return (record.toDTO(), t, removable)
         }
 
         runner.cancel(jobID: uuid)
@@ -694,12 +757,13 @@ final class BridgeState: @unchecked Sendable {
             if record.kind == "download" {
                 startDownloadJob(record: record, binaries: binaries)
             } else if let uploadURL = record.uploadTempURL {
+                let shouldDeleteInput = !record.saveBesideInput
                 let task = Task { [weak self] in
                     guard let self else { return }
                     await self.runCompressionStage(
                         record: record,
                         inputURL: uploadURL,
-                        deleteInputAfter: true,
+                        deleteInputAfter: shouldDeleteInput,
                         binaries: binaries
                     )
                 }
@@ -771,11 +835,15 @@ final class BridgeState: @unchecked Sendable {
                     try? FileManager.default.removeItem(at: stagingDir)
 
                     let probedMeta = try? await FFprobeService.probe(url: finalURL, ffprobeURL: binaries.ffprobeURL)
+                    let shouldAutoCopy = self.lock.withLock { self.autoCopyToClipboard }
+                    let didAutoCopy = shouldAutoCopy ? MacOSActions.copyFileToPasteboard(url: finalURL) : false
+
                     let dto: BridgeJobDTO = self.lock.withLock {
                         record.originalFileName = finalURL.lastPathComponent
                         record.downloadedFileURL = finalURL
                         record.downloadedSizeBytes = dlOutput.fileSizeBytes
                         record.metadata = probedMeta
+                        record.autoCopied = didAutoCopy
                         record.status = "downloaded"
                         record.statusDetail = nil
                         record.task = nil
@@ -811,7 +879,12 @@ final class BridgeState: @unchecked Sendable {
         let originalFileName = lock.withLock { record.originalFileName }
         let preset = lock.withLock { record.preset }
         let saveToDownloads = lock.withLock { record.saveToDownloads }
-        let targetDir = saveToDownloads ? self.outputDirectory : self.interceptDirectory
+        let saveBesideInput = lock.withLock { record.saveBesideInput }
+        let kind = lock.withLock { record.kind }
+        let targetDir: URL = {
+            if saveBesideInput { return inputURL.deletingLastPathComponent() }
+            return saveToDownloads ? self.outputDirectory : self.interceptDirectory
+        }()
         let stem = (originalFileName as NSString).deletingPathExtension
         let outputStem = stem.isEmpty ? "video" : stem
 
@@ -861,9 +934,13 @@ final class BridgeState: @unchecked Sendable {
                 }
             }
 
+            let shouldAutoCopy = lock.withLock { self.autoCopyToClipboard } && (kind != "intercept")
+            let didAutoCopy = shouldAutoCopy ? MacOSActions.copyFileToPasteboard(url: result.outputURL) : false
+
             let doneDTO: BridgeJobDTO? = lock.withLock {
                 guard record.status == "compressing" else { return nil }
                 record.result = result
+                record.autoCopied = didAutoCopy
                 record.status = "completed"
                 record.task = nil
                 runningIDs.remove(jobID)

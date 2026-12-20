@@ -277,42 +277,51 @@ struct ContentView: View {
     // MARK: - Footer
 
     private var footerBar: some View {
-        HStack(spacing: 12) {
-            Toggle(isOn: $viewModel.moveOriginalToTrash) {
-                HStack(spacing: 5) {
-                    Text("Перемещать оригинал в Корзину после сжатия")
+        VStack(spacing: 6) {
+            HStack(spacing: 14) {
+                Toggle(isOn: $viewModel.autoCopyToClipboard) {
+                    Text("Автокопировать в буфер (⌘V)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(viewModel.autoCopyToClipboard ? Color.primary : Color.secondary)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .help("Сразу копировать готовый файл в системный буфер обмена после сжатия.")
+
+                Toggle(isOn: $viewModel.moveOriginalToTrash) {
+                    Text("Оригинал в Корзину")
                         .font(.system(size: 11.5))
                         .foregroundStyle(viewModel.moveOriginalToTrash ? Color.orange : Color.secondary)
                 }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .help("Оригинал безопасно переносится в системную Корзину macOS (FileManager.trashItem) только после успешного создания готового MP4.")
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .help("Оригинал безопасно переносится в системную Корзину macOS (FileManager.trashItem) только после успешного создания готового MP4.")
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            if viewModel.totalSavedBytes > 0 {
-                Text("Сэкономлено \(SlimVidFormatters.fileSize(viewModel.totalSavedBytes))")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.green)
-                    .monospacedDigit()
-            }
-
-            if viewModel.activeJobCount > 1 {
-                Button("Отменить все") {
-                    viewModel.cancelAllActive()
+                if viewModel.totalSavedBytes > 0 {
+                    Text("Сэкономлено \(SlimVidFormatters.fileSize(viewModel.totalSavedBytes))")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .monospacedDigit()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
 
-            if viewModel.finishedJobsCount > 0 {
-                Button("Очистить") {
-                    viewModel.clearFinished()
+                if viewModel.activeJobCount > 1 {
+                    Button("Отменить все") {
+                        viewModel.cancelAllActive()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Убрать завершённые файлы из списка (⌘K)")
+
+                if viewModel.finishedJobsCount > 0 {
+                    Button("Очистить") {
+                        viewModel.clearFinished()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Убрать завершённые файлы из списка (⌘K)")
+                }
             }
         }
         .padding(.horizontal, 18)

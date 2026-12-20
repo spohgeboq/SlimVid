@@ -40,6 +40,7 @@
   const urlInput = document.getElementById("url-input");
   const urlSubmitBtn = document.getElementById("url-submit-btn");
   const autoCompressDlCheck = document.getElementById("auto-compress-dl");
+  const autoCopyToggle = document.getElementById("auto-copy-toggle");
   const autoInterceptToggle = document.getElementById("auto-intercept-toggle");
   const siteExcludeBtn = document.getElementById("site-exclude-btn");
   const bannerEl = document.getElementById("banner");
@@ -63,9 +64,11 @@
   // State
   let selectedPreset = "balanced";
   let autoCompressAfterDownload = false;
+  let autoCopyToClipboard = true;
   let autoCompressUploads = true;
   let excludedHosts = [];
   let activeTabHost = null;
+  const isTabMode = new URLSearchParams(window.location.search).get("mode") === "tab";
 
   let bridgeConnected = false;
   let bridgeReady = false;
@@ -83,9 +86,8 @@
   let prevActiveCount = 0;
   let batchCompleted = [];
 
-  // Mode: Side Panel vs Full Tab
-  const params = new URLSearchParams(window.location.search);
-  if (params.get("mode") === "tab") {
+  // Mode: Popup vs Full Tab
+  if (isTabMode) {
     document.body.classList.add("mode-tab");
     openTabBtn.classList.add("hidden");
   }
@@ -93,7 +95,7 @@
   // Restore saved settings
   if (chrome.storage && chrome.storage.local) {
     chrome.storage.local.get(
-      ["selectedPreset", "autoCompressAfterDownload", "autoCompressUploads", "excludedHosts"],
+      ["selectedPreset", "autoCompressAfterDownload", "autoCopyToClipboard", "autoCompressUploads", "excludedHosts"],
       (res) => {
         if (!res) return;
         if (res.selectedPreset && PRESETS[res.selectedPreset]) {
@@ -102,6 +104,10 @@
         if (typeof res.autoCompressAfterDownload === "boolean") {
           autoCompressAfterDownload = res.autoCompressAfterDownload;
           autoCompressDlCheck.checked = autoCompressAfterDownload;
+        }
+        if (typeof res.autoCopyToClipboard === "boolean") {
+          autoCopyToClipboard = res.autoCopyToClipboard;
+          autoCopyToggle.checked = autoCopyToClipboard;
         }
         if (typeof res.autoCompressUploads === "boolean") {
           autoCompressUploads = res.autoCompressUploads;
@@ -933,9 +939,11 @@
       }
 
       const isCopied = copiedJobIds.has(job.id);
+      const showCopied = isCopied || Boolean(job.autoCopied);
       const copyBtn = document.createElement("button");
-      copyBtn.className = "btn btn-secondary btn-sm" + (isCopied ? " btn-copied" : "");
-      copyBtn.textContent = isCopied ? "✓ Скопировано" : "Копировать";
+      copyBtn.className = "btn btn-secondary btn-sm" + (showCopied ? " btn-copied" : "");
+      copyBtn.textContent = isCopied ? "✓ Скопировано" : (job.autoCopied ? "✓ В буфере" : "Копировать");
+      copyBtn.title = "Файл можно сразу вставить по ⌘V в Telegram, Notion, Finder (нажмите, чтобы скопировать снова)";
       copyBtn.addEventListener("click", () => copyJobFile(job.id));
       actions.appendChild(copyBtn);
 
@@ -978,9 +986,10 @@
         actions.appendChild(sent);
       } else {
         const isCopied = copiedJobIds.has(job.id);
+        const showCopied = isCopied || Boolean(job.autoCopied);
         const copyBtn = document.createElement("button");
-        copyBtn.className = "btn btn-secondary btn-sm" + (isCopied ? " btn-copied" : "");
-        copyBtn.textContent = isCopied ? "✓ Скопировано" : "Копировать";
+        copyBtn.className = "btn btn-secondary btn-sm" + (showCopied ? " btn-copied" : "");
+        copyBtn.textContent = isCopied ? "✓ Скопировано" : (job.autoCopied ? "✓ В буфере" : "Копировать");
         copyBtn.title = "Скопировать готовый MP4 в буфер обмена (⌘V)";
         copyBtn.addEventListener("click", () => copyJobFile(job.id));
         actions.appendChild(copyBtn);
@@ -1063,12 +1072,40 @@
     }
   });
 
+  autoCopyToggle.addEventListener("change", () => {
+    autoCopyToClipboard = autoCopyToggle.checked;
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ autoCopyToClipboard });
+    }
+    apiFetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ autoCopyToClipboard })
+    }).catch(() => {});
+  });
+
   autoInterceptToggle.addEventListener("change", () => {
     autoCompressUploads = autoInterceptToggle.checked;
     if (chrome.storage && chrome.storage.local) {
       chrome.storage.local.set({ autoCompressUploads });
     }
   });
+
+  function openFilePicker() {
+    // Inside a Chrome toolbar popup on macOS, <input type="file"> closes the popup before returning files.
+    // Delegate to SlimVidBridge's native macOS NSOpenPanel instead so files compress immediately from disk!
+    if (!isTabMode && bridgeConnected && bridgeReady) {
+      apiFetch("/api/pick-files", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset: selectedPreset })
+      }).catch(() => {
+        showBanner("Не удалось открыть выбор файлов.", "err");
+      });
+      return;
+    }
+    fileInput.click();
+  }
 
   siteExcludeBtn.addEventListener("click", () => {
     if (!activeTabHost) return;
@@ -1092,8 +1129,8 @@
   bannerClose.addEventListener("click", () => bannerEl.classList.add("hidden"));
   retryConnectBtn.addEventListener("click", () => checkHealthAndConnect());
 
-  pickFilesBtn.addEventListener("click", () => fileInput.click());
-  addMoreBtn.addEventListener("click", () => fileInput.click());
+  pickFilesBtn.addEventListener("click", openFilePicker);
+  addMoreBtn.addEventListener("click", openFilePicker);
   clearBtn.addEventListener("click", () => clearFinished());
 
   fileInput.addEventListener("change", () => {
@@ -1146,7 +1183,7 @@
       setPreset("webLightweight");
     } else if (ev.key.toLowerCase() === "o") {
       ev.preventDefault();
-      if (!pickFilesBtn.disabled) fileInput.click();
+      if (!pickFilesBtn.disabled) openFilePicker();
     } else if (ev.key.toLowerCase() === "k") {
       ev.preventDefault();
       clearFinished();

@@ -206,6 +206,13 @@ struct JobRowView: View {
                             .fill(pct > 0 ? Color.green.opacity(0.14) : (pct < 0 ? Color.orange.opacity(0.14) : Color.primary.opacity(0.06)))
                     )
 
+                if job.autoCopied {
+                    Label("В буфере ⌘V", systemImage: "checkmark")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                }
+
                 if result.originalTrashed {
                     Label("Оригинал в Корзине", systemImage: "trash")
                         .font(.system(size: 10.5))

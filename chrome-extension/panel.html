@@ -111,14 +111,22 @@
     </main>
 
     <footer class="footer">
-      <div class="footer-top">
-        <label class="switch-row" title="Автоматически сжимать видео на лету при прикреплении или перетаскивании в Telegram Web, Notion, Gmail и другие сайты (⌥⇧A)">
-          <input id="auto-intercept-toggle" type="checkbox" class="switch-input" checked />
+      <div class="footer-switches">
+        <label class="switch-row" title="Автоматически копировать каждое скачанное и сжатое видео в буфер обмена (сразу жмите ⌘V в Telegram, Notion, Finder)">
+          <input id="auto-copy-toggle" type="checkbox" class="switch-input" checked />
           <span class="switch-track"></span>
-          <span class="switch-label">Автосжатие при отправке на сайты</span>
-          <kbd class="kbd-muted">⌥⇧A</kbd>
+          <span class="switch-label">Автокопировать (⌘V)</span>
         </label>
-        <button id="site-exclude-btn" class="site-pill hidden" title="Включить или отключить автосжатие для текущего сайта"></button>
+
+        <div class="footer-top">
+          <label class="switch-row" title="Автоматически сжимать видео на лету при прикреплении или перетаскивании в Telegram Web, Notion, Gmail и другие сайты (⌥⇧A)">
+            <input id="auto-intercept-toggle" type="checkbox" class="switch-input" checked />
+            <span class="switch-track"></span>
+            <span class="switch-label">Автосжатие при отправке</span>
+            <kbd class="kbd-muted">⌥⇧A</kbd>
+          </label>
+          <button id="site-exclude-btn" class="site-pill hidden" title="Включить или отключить автосжатие для текущего сайта"></button>
+        </div>
       </div>
 
       <div class="footer-bottom">

@@ -122,6 +122,18 @@ EOF
     launchctl bootstrap "gui/${UID_NUM}" "$LAUNCH_AGENT_PLIST"
     launchctl kickstart -k "gui/${UID_NUM}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
 
+    # Install macOS Finder Quick Action ("Быстрые действия → Сжать через SlimVid")
+    QUICK_ACTION_SRC="$PROJECT_DIR/Resources/QuickAction/Сжать через SlimVid.workflow"
+    QUICK_ACTION_DST="$HOME/Library/Services/Сжать через SlimVid.workflow"
+    if [[ -d "$QUICK_ACTION_SRC" ]]; then
+        mkdir -p "$HOME/Library/Services"
+        rm -rf "$QUICK_ACTION_DST"
+        cp -R "$QUICK_ACTION_SRC" "$QUICK_ACTION_DST"
+        /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
+        /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
+        echo "✅ Installed Finder Quick Action: $QUICK_ACTION_DST"
+    fi
+
     echo "✅ Installed ${INSTALL_PATH}"
     echo "✅ Running LaunchAgent ${LAUNCH_AGENT_LABEL} on http://127.0.0.1:${BRIDGE_PORT}"
     echo "✅ Chrome extension ready at: ${CHROME_EXT_DIR}"

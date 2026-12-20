@@ -37,6 +37,7 @@ final class VideoJob: Identifiable {
     var metadata: VideoMetadata?
     var thumbnail: NSImage?
     var justCopied: Bool = false
+    var autoCopied: Bool = false
 
     var task: Task<Void, Never>?
 
@@ -68,6 +69,11 @@ final class QueueViewModel {
 
     var selectedPreset: CompressionPreset = .balanced
     var moveOriginalToTrash: Bool = false
+    var autoCopyToClipboard: Bool {
+        didSet {
+            UserDefaults.standard.set(autoCopyToClipboard, forKey: "SlimVid.autoCopyToClipboard")
+        }
+    }
     var maxConcurrentJobs: Int = 2
     var jobs: [VideoJob] = []
     var binaries: FFmpegBinaries?
@@ -78,16 +84,22 @@ final class QueueViewModel {
     private let runner = CompressionRunner()
     private var runningJobIDs: Set<UUID> = []
 
-    // Batch tracking for end-of-queue macOS notification.
+    // Batch tracking for end-of-queue macOS notification & multi-file auto-copy.
     private var batchActive = false
     private var batchCompletedCount = 0
     private var batchFailedCount = 0
     private var batchOriginalBytes: Int64 = 0
     private var batchCompressedBytes: Int64 = 0
     private var batchLastCompletedName: String?
+    private var batchCompletedOutputURLs: [URL] = []
     private var bannerDismissTask: Task<Void, Never>?
 
     private init() {
+        if UserDefaults.standard.object(forKey: "SlimVid.autoCopyToClipboard") == nil {
+            self.autoCopyToClipboard = true
+        } else {
+            self.autoCopyToClipboard = UserDefaults.standard.bool(forKey: "SlimVid.autoCopyToClipboard")
+        }
         detectBinaries()
     }
 
@@ -358,6 +370,14 @@ final class QueueViewModel {
                 self.batchOriginalBytes += result.originalSizeBytes
                 self.batchCompressedBytes += result.compressedSizeBytes
                 self.batchLastCompletedName = result.outputURL.lastPathComponent
+                self.batchCompletedOutputURLs.append(result.outputURL)
+
+                if self.autoCopyToClipboard {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.writeObjects([result.outputURL as NSURL])
+                    job.autoCopied = true
+                }
 
                 self.finishJob(jobID: jobID, state: .completed(result))
             } catch SlimVidError.cancelled {
@@ -389,6 +409,11 @@ final class QueueViewModel {
         guard !stillActive else { return }
 
         batchActive = false
+        if autoCopyToClipboard && batchCompletedOutputURLs.count > 1 {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(batchCompletedOutputURLs.map { $0 as NSURL })
+        }
         if batchCompletedCount > 0 {
             NotificationService.shared.notifyBatchFinished(
                 completedCount: batchCompletedCount,
@@ -406,6 +431,7 @@ final class QueueViewModel {
         batchOriginalBytes = 0
         batchCompressedBytes = 0
         batchLastCompletedName = nil
+        batchCompletedOutputURLs.removeAll()
     }
 
     private func showBanner(_ kind: BannerMessage.Kind, text: String) {
