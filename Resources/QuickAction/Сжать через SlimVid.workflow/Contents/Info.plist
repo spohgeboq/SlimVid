@@ -13,6 +13,8 @@
 			<dict>
 				<key>default</key>
 				<string>Сжать через SlimVid</string>
+				<key>ru</key>
+				<string>Сжать через SlimVid</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>runWorkflowAsService</string>

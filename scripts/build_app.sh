@@ -129,9 +129,34 @@ EOF
         mkdir -p "$HOME/Library/Services"
         rm -rf "$QUICK_ACTION_DST"
         cp -R "$QUICK_ACTION_SRC" "$QUICK_ACTION_DST"
+        # Enable Finder Quick Action (FinderPreview + ContextMenu + ServicesMenu) in pbs.plist
+        python3 - <<'PY'
+import os, plistlib, subprocess
+pbs_path = os.path.expanduser("~/Library/Preferences/pbs.plist")
+data = {}
+if os.path.exists(pbs_path):
+    with open(pbs_path, "rb") as f:
+        data = plistlib.load(f)
+status = data.setdefault("NSServicesStatus", {})
+key = "(null) - Сжать через SlimVid - runWorkflowAsService"
+status[key] = {
+    "enabled_context_menu": True,
+    "enabled_services_menu": True,
+    "presentation_modes": {
+        "ContextMenu": True,
+        "FinderPreview": True,
+        "ServicesMenu": True,
+        "TouchBar": True,
+    },
+}
+with open(pbs_path, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PY
+        killall cfprefsd >/dev/null 2>&1 || true
+        killall pbs >/dev/null 2>&1 || true
         /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
         /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
-        echo "✅ Installed Finder Quick Action: $QUICK_ACTION_DST"
+        echo "✅ Installed & enabled Finder Quick Action: $QUICK_ACTION_DST"
     fi
 
     echo "✅ Installed ${INSTALL_PATH}"
