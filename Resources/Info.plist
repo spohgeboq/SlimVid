@@ -36,6 +36,33 @@
     <false/>
     <key>NSUserNotificationAlertStyle</key>
     <string>alert</string>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Сжать через SlimVid</string>
+                <key>ru</key>
+                <string>Сжать через SlimVid</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>compressVideos</string>
+            <key>NSPortName</key>
+            <string>SlimVid</string>
+            <key>NSRequiredContext</key>
+            <dict/>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.movie</string>
+                <string>com.apple.quicktime-movie</string>
+                <string>public.mpeg-4</string>
+                <string>com.apple.m4v-video</string>
+                <string>org.matroska.mkv</string>
+                <string>org.webmproject.webm</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

@@ -52,8 +52,8 @@
 
 Одна установка даёт сразу оба инструмента, работающих на общем Swift-ядре `SlimVidCore`:
 
-### 1. Нативное приложение `/Applications/SlimVid.app` + Быстрые действия в Finder
-* **Drag & Drop** в окно, через выбор файлов (`⌘O`), прямо на иконку **SlimVid** в Dock, либо **правый клик в Finder → Быстрые действия → Сжать через SlimVid** (поддержка `.mov`, `.mp4`, `.m4v`, `.mkv`, `.webm` и целых папок).
+### 1. Нативное приложение `/Applications/SlimVid.app` + пункт в контекстном меню Finder
+* **Drag & Drop** в окно, через выбор файлов (`⌘O`), прямо на иконку **SlimVid** в Dock, либо **правый клик по видео в Finder → Сжать через SlimVid** (прямо на верхнем уровне меню через нативный macOS `NSServices`, без захода в подменю «Быстрые действия»). Поддержка `.mov`, `.mp4`, `.m4v`, `.mkv`, `.webm` и целых папок.
 * **Автокопирование в буфер обмена (`⌘V`):** готовый `.mp4` (или вся пачка сжатых видео сразу) автоматически попадает в системный буфер `NSPasteboard` — не нужно даже нажимать «Копировать», сразу жмите `⌘V` в Telegram, Notion или Slack.
 * **Параллельная очередь** до 2 видео одновременно с превью кадров, реальным прогрессом из `-progress pipe:1`, ETA, скоростью (`3.4×`), кнопкой **«В Finder»** и системным уведомлением macOS по завершении очереди.
 * **Безопасность файлов:** оригинал никогда не перезаписывается (`_compressed.mp4`, `_compressed_2.mp4`, ...), временный файл скрыт до успешного `exit 0` и удаляется при отмене.
@@ -106,7 +106,7 @@ cd SlimVid
 2. Компилирует релизные `arm64`-бинарники `SlimVid` и `SlimVidBridge`.
 3. Собирает и подписывает `/Applications/SlimVid.app`.
 4. Создаёт локальный токен авторизации и запускает фоновый сервис `com.nurkasym.slimvid.bridge` (`LaunchAgent`).
-5. Устанавливает Finder Quick Action в `~/Library/Services/Сжать через SlimVid.workflow`.
+5. Регистрирует пункт **«Сжать через SlimVid»** прямо на верхнем уровне контекстного меню Finder.
 
 После этого **SlimVid** сразу доступен в `/Applications`, Spotlight и Dock.
 
@@ -146,9 +146,8 @@ SlimVid/
 │   └── SlimVidVerify/            # Автоматические unit- и E2E-тесты пайплайна сжатия
 ├── chrome-extension/             # Расширение Chrome MV3 (Popup, хоткеи, upload_interceptor.js)
 ├── Resources/
-│   ├── Info.plist                # UTI видеоформатов, Dock Drop, параметры .app бандла
-│   ├── AppIconSource.png         # Исходник иконки приложения (1024×1024)
-│   └── QuickAction/              # Finder Quick Action («Быстрые действия → Сжать через SlimVid»)
+│   ├── Info.plist                # UTI видеоформатов, Dock Drop, NSServices (Finder menu)
+│   └── AppIconSource.png         # Исходник иконки приложения (1024×1024)
 └── scripts/
     ├── generate_icon.swift       # Генератор .icns (macOS), PNG-иконок Chrome и docs/icon.png
     └── build_app.sh              # Единый скрипт сборки, подписи, установки и настройки LaunchAgent

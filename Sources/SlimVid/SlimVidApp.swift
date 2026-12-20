@@ -10,10 +10,31 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var openMainWindowAction: (() -> Void)?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NotificationService.shared.configure()
         NSApp.setActivationPolicy(.regular)
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc(compressVideos:userData:error:)
+    func compressVideos(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let urls = (pboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]) ?? []
+        guard !urls.isEmpty else { return }
+        QueueViewModel.shared.enqueue(urls: urls)
+        bringMainWindowToFront()
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {

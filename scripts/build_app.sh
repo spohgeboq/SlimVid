@@ -122,42 +122,37 @@ EOF
     launchctl bootstrap "gui/${UID_NUM}" "$LAUNCH_AGENT_PLIST"
     launchctl kickstart -k "gui/${UID_NUM}/${LAUNCH_AGENT_LABEL}" >/dev/null 2>&1 || true
 
-    # Install macOS Finder Quick Action ("Быстрые действия → Сжать через SlimVid")
-    QUICK_ACTION_SRC="$PROJECT_DIR/Resources/QuickAction/Сжать через SlimVid.workflow"
-    QUICK_ACTION_DST="$HOME/Library/Services/Сжать через SlimVid.workflow"
-    if [[ -d "$QUICK_ACTION_SRC" ]]; then
-        mkdir -p "$HOME/Library/Services"
-        rm -rf "$QUICK_ACTION_DST"
-        cp -R "$QUICK_ACTION_SRC" "$QUICK_ACTION_DST"
-        # Enable Finder Quick Action (FinderPreview + ContextMenu + ServicesMenu) in pbs.plist
-        python3 - <<'PY'
-import os, plistlib, subprocess
+    # Remove legacy Quick Action workflow so SlimVid appears cleanly at the top level of Finder's right-click menu
+    rm -rf "$HOME/Library/Services/Сжать через SlimVid.workflow"
+
+    # Enable native SlimVid.app NSServices entry at top level of Finder right-click menu (ContextMenu + ServicesMenu)
+    python3 - <<'PY'
+import os, plistlib
 pbs_path = os.path.expanduser("~/Library/Preferences/pbs.plist")
 data = {}
 if os.path.exists(pbs_path):
     with open(pbs_path, "rb") as f:
         data = plistlib.load(f)
 status = data.setdefault("NSServicesStatus", {})
-key = "(null) - Сжать через SlimVid - runWorkflowAsService"
-status[key] = {
+status.pop("(null) - Сжать через SlimVid - runWorkflowAsService", None)
+status["com.nurkasym.slimvid - Сжать через SlimVid - compressVideos"] = {
     "enabled_context_menu": True,
     "enabled_services_menu": True,
     "presentation_modes": {
         "ContextMenu": True,
-        "FinderPreview": True,
         "ServicesMenu": True,
-        "TouchBar": True,
     },
 }
 with open(pbs_path, "wb") as f:
     plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
 PY
-        killall cfprefsd >/dev/null 2>&1 || true
-        killall pbs >/dev/null 2>&1 || true
-        /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
-        /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
-        echo "✅ Installed & enabled Finder Quick Action: $QUICK_ACTION_DST"
-    fi
+    killall cfprefsd >/dev/null 2>&1 || true
+    killall pbs >/dev/null 2>&1 || true
+    sleep 0.3
+    /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
+    /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
+    killall Finder >/dev/null 2>&1 || true
+    echo "✅ Enabled top-level Finder context menu: Сжать через SlimVid"
 
     echo "✅ Installed ${INSTALL_PATH}"
     echo "✅ Running LaunchAgent ${LAUNCH_AGENT_LABEL} on http://127.0.0.1:${BRIDGE_PORT}"
