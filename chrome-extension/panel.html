@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SlimVid — Сжатие видео</title>
+  <link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="header">
+      <div class="header-top">
+        <div class="brand">
+          <img src="icons/icon32.png" alt="SlimVid" class="brand-icon" />
+          <span class="brand-title">SlimVid</span>
+        </div>
+
+        <div class="header-right">
+          <div id="status-pill" class="status-pill status-connecting" title="Локальный движок SlimVidBridge">
+            <span class="status-dot"></span>
+            <span id="status-text">Подключение…</span>
+          </div>
+          <button id="open-tab-btn" class="icon-btn" title="Открыть в отдельной вкладке" aria-label="Открыть во вкладке">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M6.5 3.5H3.5C2.95 3.5 2.5 3.95 2.5 4.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H11.5C12.05 13.5 12.5 13.05 12.5 12.5V9.5M9.5 2.5H13.5M13.5 2.5V6.5M13.5 2.5L7.5 8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="segmented" role="tablist" aria-label="Пресет сжатия">
+        <button class="seg-btn active" data-preset="balanced" role="tab" aria-selected="true">Баланс</button>
+        <button class="seg-btn" data-preset="maxQuality" role="tab" aria-selected="false">Макс. качество</button>
+        <button class="seg-btn" data-preset="webLightweight" role="tab" aria-selected="false">Суперлёгкое</button>
+      </div>
+
+      <p id="preset-subtitle" class="preset-subtitle">Родное разрешение и FPS · CRF 24 · как оригинал</p>
+    </header>
+
+    <div id="banner" class="banner hidden" role="status">
+      <span id="banner-text"></span>
+      <button id="banner-close" class="banner-close" aria-label="Закрыть">×</button>
+    </div>
+
+    <div id="offline-banner" class="offline-banner hidden" role="alert">
+      <div class="offline-body">
+        <strong>Локальный движок не отвечает</strong>
+        <span>Убедитесь, что установлен и запущен локальный сервис <code>SlimVidBridge</code> (автозапуск настроен скриптом <code>build_app.sh</code>).</span>
+      </div>
+      <button id="retry-connect-btn" class="btn btn-secondary btn-sm">Повторить</button>
+    </div>
+
+    <main class="main">
+      <!-- Empty Drop Zone -->
+      <section id="empty-state" class="empty-zone">
+        <div class="empty-card">
+          <div class="empty-icon-wrap">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M10 9.2L15.2 12L10 14.8V9.2Z" fill="currentColor"/>
+              <path d="M6.5 4.5V19.5M17.5 4.5V19.5" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.45"/>
+            </svg>
+          </div>
+          <h1 class="empty-title">Перетащите видео сюда</h1>
+          <p class="empty-sub">MOV, MP4, M4V, MKV, WEBM · можно сразу пачкой</p>
+          <button id="pick-files-btn" class="btn btn-primary">Выбрать файлы…</button>
+          <p class="empty-hint">Сжимает локальный <code>ffmpeg-full</code> на полной скорости Mac.<br/>После сжатия кнопка «Копировать» позволяет сразу нажать <strong>⌘V</strong> в Telegram, Notion или Gmail.</p>
+        </div>
+      </section>
+
+      <!-- Active Queue -->
+      <section id="queue-state" class="queue-section hidden">
+        <div class="queue-toolbar">
+          <div class="queue-toolbar-left">
+            <button id="add-more-btn" class="btn btn-secondary btn-sm">+ Выбрать файлы…</button>
+            <span class="toolbar-hint">или перетащите ещё</span>
+          </div>
+          <span id="queue-counter" class="queue-counter"></span>
+        </div>
+
+        <div id="job-list" class="job-list"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-left">
+        <span id="output-dir-label" class="footer-meta" title="Папка сохранения готовых MP4">Сохранение: ~/Downloads</span>
+        <span id="saved-total" class="saved-total hidden"></span>
+      </div>
+      <div class="footer-right">
+        <button id="clear-btn" class="btn btn-secondary btn-sm hidden" title="Убрать завершённые (⌘K)">Очистить</button>
+      </div>
+    </footer>
+
+    <!-- Full-Window Drag Overlay -->
+    <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+      <div class="drop-overlay-box">
+        <div class="drop-overlay-icon">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="10" fill="currentColor" fill-opacity="0.14"/>
+            <path d="M12 7V15M12 15L8.5 11.5M12 15L15.5 11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="drop-overlay-title">Отпустите, чтобы сжать</div>
+        <div id="drop-overlay-preset" class="drop-overlay-sub">Пресет: Баланс · CRF 24</div>
+      </div>
+    </div>
+
+    <input
+      id="file-input"
+      type="file"
+      multiple
+      accept=".mov,.mp4,.m4v,.mkv,.webm,video/*"
+      class="sr-only"
+    />
+  </div>
+
+  <script src="bridge_config.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
