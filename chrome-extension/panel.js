@@ -130,17 +130,19 @@
   }
 
   function refreshActiveTabHost() {
-    if (!chrome.tabs) return;
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const urlStr = tabs?.[0]?.url || "";
+    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    chrome.runtime.sendMessage({ type: "GET_TARGET_WEB_TAB" }, (tab) => {
+      const urlStr = tab?.url || "";
       if (urlStr.startsWith("http://") || urlStr.startsWith("https://")) {
         try {
           activeTabHost = new URL(urlStr).hostname;
+          downloadTabBtn.title = `Скачать видео с ${activeTabHost} (${tab.title || ""}) · ⌥⇧S`;
         } catch (_e) {
           activeTabHost = null;
         }
       } else {
         activeTabHost = null;
+        downloadTabBtn.title = "Скачать видео с текущей вкладки (⌥⇧S)";
       }
       updateSiteExcludePill();
     });

@@ -192,8 +192,12 @@ final class LocalHTTPServer: @unchecked Sendable {
 
         do {
             let dto = try state.enqueueWebDownload(request: payload)
+            fputs("[SlimVidBridge] POST /api/download -> 202 id=\(dto.id) url=\(payload.url) autoCompress=\(payload.autoCompress ?? false)\n", stderr)
+            fflush(stderr)
             sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
         } catch {
+            fputs("[SlimVidBridge] POST /api/download -> 400 error=\(error.localizedDescription)\n", stderr)
+            fflush(stderr)
             sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
         }
     }

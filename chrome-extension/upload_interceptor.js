@@ -1,12 +1,11 @@
 (() => {
   "use strict";
 
-  // Never run inside extension pages or non-HTTP pages.
   if (location.protocol !== "http:" && location.protocol !== "https:") return;
 
   const SUPPORTED_EXTS = new Set(["mov", "mp4", "m4v", "mkv", "webm"]);
-  const MIN_SIZE_BYTES = 512 * 1024; // 512 KB minimum so tiny clips pass through instantly
-  const CHUNK_BYTES = 1536 * 1024; // 1.5 MB chunk size -> constant ~3 MB memory
+  const MIN_SIZE_BYTES = 512 * 1024;
+  const CHUNK_BYTES = 1536 * 1024;
 
   let settings = {
     autoCompressUploads: true,
@@ -62,17 +61,48 @@
   function shouldCompressFile(file) {
     if (!file || typeof file.name !== "string") return false;
     if (file.size < MIN_SIZE_BYTES) return false;
-    // Never double-compress files already compressed by SlimVid.
     if (/_compressed(_\d+)?\.mp4$/i.test(file.name)) return false;
     const ext = (file.name.split(".").pop() || "").toLowerCase();
     return SUPPORTED_EXTS.has(ext);
   }
 
-  // MARK: - Shadow DOM Isolated macOS Floating Toast UI
+  // MARK: - Physical-Key Hotkeys (Works on Russian, English, Kazakh, and ANY macOS layout!)
+
+  function isTypingTarget(el) {
+    if (!el || !(el instanceof Element)) return false;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    return false;
+  }
+
+  window.addEventListener(
+    "keydown",
+    (ev) => {
+      if (!ev.altKey || !ev.shiftKey || ev.metaKey || ev.ctrlKey) return;
+      if (ev.repeat) return;
+      if (isTypingTarget(ev.target)) return;
+
+      let command = null;
+      if (ev.code === "KeyS") command = "download-current-tab";
+      else if (ev.code === "KeyC") command = "download-and-compress-tab";
+      else if (ev.code === "KeyA") command = "toggle-auto-compress";
+
+      if (!command) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      chrome.runtime.sendMessage({ type: "HOTKEY_COMMAND", command }).catch(() => {});
+    },
+    true
+  );
+
+  // MARK: - Shadow DOM Isolated macOS Floating Toast & Live Download Card
 
   let shadowRoot = null;
   let toastContainer = null;
   let noticeTimer = null;
+  let liveDownloadCard = null;
+  let liveDownloadHideTimer = null;
 
   function ensureToastHost() {
     if (shadowRoot && toastContainer && document.documentElement.contains(shadowRoot.host)) {
@@ -97,7 +127,7 @@
       }
       .toast {
         pointer-events: auto;
-        width: 332px;
+        width: 344px;
         max-width: calc(100vw - 32px);
         background: rgba(255, 255, 255, 0.96);
         color: #1d1d1f;
@@ -129,6 +159,8 @@
           border-color: rgba(255, 255, 255, 0.16);
         }
         .btn:hover { background: rgba(255, 255, 255, 0.15); }
+        .close-x { color: #a1a1a6; }
+        .close-x:hover { color: #f5f5f7; }
       }
       @keyframes svIn {
         from { opacity: 0; transform: translateY(8px) scale(0.98); }
@@ -161,6 +193,17 @@
         color: #6e6e73;
         font-variant-numeric: tabular-nums;
       }
+      .close-x {
+        border: none;
+        background: transparent;
+        color: #8e8e93;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 2px 4px;
+        border-radius: 5px;
+      }
+      .close-x:hover { color: #1d1d1f; }
       .track {
         width: 100%;
         height: 5px;
@@ -174,11 +217,20 @@
         background: #0a84ff;
         transition: width 0.2s ease-out;
       }
+      .fill.indet {
+        width: 35% !important;
+        animation: svSlide 1.2s ease-in-out infinite;
+      }
+      @keyframes svSlide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(300%); }
+      }
       .actions {
         display: flex;
         align-items: center;
         justify-content: flex-end;
         gap: 6px;
+        flex-wrap: wrap;
       }
       .btn {
         border: 1px solid rgba(0, 0, 0, 0.14);
@@ -192,6 +244,16 @@
         font-family: inherit;
       }
       .btn:hover { background: #f2f2f7; }
+      .btn-accent {
+        background: #0a84ff;
+        color: #fff;
+        border-color: transparent;
+      }
+      .btn-accent:hover { background: #0070e0; }
+      .btn-copied {
+        color: #248a3d !important;
+        border-color: #248a3d !important;
+      }
       .toast.success .title { color: #248a3d; }
       .toast.error .title { color: #d70015; }
       .toast.warn .title { color: #c96a00; }
@@ -199,6 +261,7 @@
         .toast.success .title { color: #32d74b; }
         .toast.error .title { color: #ff453a; }
         .toast.warn .title { color: #ff9f0a; }
+        .btn-copied { color: #32d74b !important; border-color: #32d74b !important; }
       }
     `;
     shadowRoot.appendChild(style);
@@ -244,9 +307,178 @@
     card.appendChild(top);
     toastContainer.appendChild(card);
 
-    noticeTimer = setTimeout(() => {
-      card.remove();
-    }, durationMs);
+    noticeTimer = setTimeout(() => card.remove(), durationMs);
+  }
+
+  function renderLiveDownloadCard(job) {
+    ensureToastHost();
+    clearTimeout(liveDownloadHideTimer);
+
+    if (!liveDownloadCard || !toastContainer.contains(liveDownloadCard)) {
+      liveDownloadCard = document.createElement("div");
+      toastContainer.appendChild(liveDownloadCard);
+    }
+
+    const status = job.status;
+    let kindClass = "";
+    if (status === "completed" || status === "downloaded") kindClass = "success";
+    else if (status === "failed") kindClass = "error";
+
+    liveDownloadCard.className = `toast ${kindClass}`;
+    liveDownloadCard.innerHTML = "";
+
+    const top = document.createElement("div");
+    top.className = "top";
+
+    const img = document.createElement("img");
+    img.className = "icon";
+    img.src = chrome.runtime.getURL("icons/icon48.png");
+    img.alt = "SlimVid";
+    top.appendChild(img);
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const title = document.createElement("div");
+    title.className = "title";
+    const sub = document.createElement("div");
+    sub.className = "sub";
+
+    if (status === "downloading" || status === "queued") {
+      title.textContent = job.fileName || "Скачивание видео…";
+      const pct = Math.round((job.fraction || 0) * 100);
+      if (job.statusDetail) {
+        sub.textContent = job.statusDetail;
+      } else if (pct > 0) {
+        const parts = [`Скачивание ${pct}%`];
+        if (job.downloadSpeedText) parts.push(job.downloadSpeedText);
+        if (job.etaText) parts.push(`ETA ${job.etaText}`);
+        sub.textContent = parts.join(" · ");
+      } else {
+        sub.textContent = "Поиск видеопотока…";
+      }
+    } else if (status === "probing") {
+      title.textContent = job.fileName || "Видео";
+      sub.textContent = "Чтение метаданных (ffprobe)…";
+    } else if (status === "compressing") {
+      title.textContent = `Сжимаю «${job.fileName || "видео"}»`;
+      const pct = Math.round((job.fraction || 0) * 100);
+      if (job.isFinalizing) {
+        sub.textContent = "99% · Финализация MP4…";
+      } else {
+        const parts = [`${pct}%`];
+        if (job.etaText) parts.push(`осталось ${job.etaText}`);
+        if (job.speed && job.speed > 0.05) parts.push(`${job.speed.toFixed(1)}×`);
+        sub.textContent = parts.join(" · ");
+      }
+    } else if (status === "downloaded") {
+      title.textContent = `✓ Сохранено: ${job.outputFileName || job.fileName}`;
+      sub.textContent = `~/Downloads · ${job.originalSizeText || ""}${job.metadataSummary ? " · " + job.metadataSummary : ""}`;
+    } else if (status === "completed") {
+      title.textContent = `✓ Готово: ${job.outputFileName || job.fileName}`;
+      sub.textContent = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})`;
+    } else if (status === "failed") {
+      title.textContent = "SlimVid — не удалось скачать";
+      sub.style.whiteSpace = "normal";
+      sub.textContent = job.errorMessage || "Неизвестная ошибка";
+    } else if (status === "cancelled") {
+      title.textContent = "Отменено";
+      sub.textContent = job.fileName || "";
+    }
+
+    meta.appendChild(title);
+    meta.appendChild(sub);
+    top.appendChild(meta);
+
+    if (status === "downloaded" || status === "completed" || status === "failed" || status === "cancelled") {
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "close-x";
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", () => {
+        if (liveDownloadCard) liveDownloadCard.remove();
+        liveDownloadCard = null;
+      });
+      top.appendChild(closeBtn);
+    }
+
+    liveDownloadCard.appendChild(top);
+
+    const isWorking = status === "queued" || status === "downloading" || status === "probing" || status === "compressing";
+    if (isWorking) {
+      const track = document.createElement("div");
+      track.className = "track";
+      const fill = document.createElement("div");
+      const pct = Math.round((job.fraction || 0) * 100);
+      const indet = (status === "queued" || status === "probing" || (status === "downloading" && pct === 0));
+      fill.className = "fill" + (indet ? " indet" : "");
+      fill.style.width = `${Math.max(3, Math.min(100, pct))}%`;
+      track.appendChild(fill);
+      liveDownloadCard.appendChild(track);
+
+      if (job.id && job.id !== "pending") {
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn";
+        cancelBtn.textContent = "Отменить";
+        cancelBtn.addEventListener("click", () => {
+          chrome.runtime.sendMessage({ type: "INPAGE_JOB_ACTION", jobId: job.id, action: "cancel" }).catch(() => {});
+        });
+        actions.appendChild(cancelBtn);
+        liveDownloadCard.appendChild(actions);
+      }
+    } else if (status === "downloaded" || status === "completed") {
+      const actions = document.createElement("div");
+      actions.className = "actions";
+
+      if (status === "downloaded" && job.canCompress) {
+        const compBtn = document.createElement("button");
+        compBtn.type = "button";
+        compBtn.className = "btn btn-accent";
+        compBtn.textContent = "Сжать";
+        compBtn.addEventListener("click", () => {
+          compBtn.disabled = true;
+          compBtn.textContent = "Запуск…";
+          chrome.runtime.sendMessage({ type: "INPAGE_JOB_ACTION", jobId: job.id, action: "compress" }).catch(() => {});
+        });
+        actions.appendChild(compBtn);
+      }
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn";
+      copyBtn.textContent = "Копировать ⌘V";
+      copyBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "INPAGE_JOB_ACTION", jobId: job.id, action: "copy" }, (r) => {
+          if (r && r.ok) {
+            copyBtn.textContent = "✓ Скопировано";
+            copyBtn.classList.add("btn-copied");
+          }
+        });
+      });
+      actions.appendChild(copyBtn);
+
+      const finderBtn = document.createElement("button");
+      finderBtn.type = "button";
+      finderBtn.className = "btn";
+      finderBtn.textContent = "В Finder";
+      finderBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({ type: "INPAGE_JOB_ACTION", jobId: job.id, action: "reveal" }).catch(() => {});
+      });
+      actions.appendChild(finderBtn);
+
+      liveDownloadCard.appendChild(actions);
+      liveDownloadHideTimer = setTimeout(() => {
+        if (liveDownloadCard) liveDownloadCard.remove();
+        liveDownloadCard = null;
+      }, 12000);
+    } else {
+      liveDownloadHideTimer = setTimeout(() => {
+        if (liveDownloadCard) liveDownloadCard.remove();
+        liveDownloadCard = null;
+      }, 6500);
+    }
   }
 
   function createProgressToast(fileName, onUseOriginal, onCancel) {
@@ -320,11 +552,44 @@
     };
   }
 
-  // Listen for hotkey / download toasts from background.js
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg && msg.type === "SLIMVID_TOAST") {
+  // Listen for toasts, live download updates, and <video> scan requests from background.js
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+
+    if (msg.type === "SLIMVID_TOAST") {
       showNoticeToast(msg.text || "", msg.kind || "info", msg.durationMs || 3200);
+      return false;
     }
+
+    if (msg.type === "SLIMVID_DOWNLOAD_UPDATE" && msg.job) {
+      renderLiveDownloadCard(msg.job);
+      return false;
+    }
+
+    if (msg.type === "SLIMVID_SCAN_VIDEOS") {
+      const urls = [];
+      const add = (u) => {
+        if (typeof u === "string" && (u.startsWith("http://") || u.startsWith("https://")) && !urls.includes(u)) {
+          urls.push(u);
+        }
+      };
+      const videos = Array.from(document.querySelectorAll("video"));
+      videos.sort((a, b) => {
+        const aPlaying = !a.paused && !a.ended ? 1 : 0;
+        const bPlaying = !b.paused && !b.ended ? 1 : 0;
+        if (aPlaying !== bPlaying) return bPlaying - aPlaying;
+        return ((b.clientWidth || 0) * (b.clientHeight || 0)) - ((a.clientWidth || 0) * (a.clientHeight || 0));
+      });
+      for (const v of videos) {
+        add(v.currentSrc);
+        add(v.src);
+        for (const s of v.querySelectorAll("source")) add(s.src);
+      }
+      sendResponse({ urls });
+      return true;
+    }
+
+    return false;
   });
 
   // MARK: - Chunked Compression via background.js Port (100% CSP-proof)
@@ -352,7 +617,7 @@
     return new Promise((resolve) => {
       let settled = false;
       let port = null;
-      let userAction = null; // "original" | "cancel"
+      let userAction = null;
       let resultChunks = [];
 
       const finish = (outcome) => {
@@ -403,7 +668,7 @@
         const buf = await slice.arrayBuffer();
         if (settled || userAction) return;
         uploadOffset += buf.byteLength;
-        const upPct = Math.round((uploadOffset / file.size) * 10); // 0..10% bar for upload phase
+        const upPct = Math.round((uploadOffset / file.size) * 10);
         toast.update(Math.max(3, upPct), `Передача в локальный FFmpeg… ${Math.round((uploadOffset / file.size) * 100)}%`);
         port.postMessage({ type: "CHUNK", data: arrayBufferToBase64(buf) });
       }
@@ -421,7 +686,7 @@
             toast.update(14, "Анализ видео (ffprobe)…");
           } else if (j.status === "compressing") {
             const frac = j.fraction || 0;
-            const barPct = 15 + Math.round(frac * 80); // 15..95%
+            const barPct = 15 + Math.round(frac * 80);
             const realPct = Math.round(frac * 100);
             if (j.isFinalizing) {
               toast.update(95, "99% · Финализация MP4…");
@@ -448,7 +713,6 @@
         } else if (msg.type === "CANCELLED") {
           finish({ status: userAction === "original" ? "original" : "cancelled", file });
         } else if (msg.type === "ERROR") {
-          // Graceful fail-open: pass original file so user can still send if bridge is down.
           finish({ status: "fallback", file, error: msg.error || "Ошибка сжатия" });
         }
       });
@@ -492,7 +756,6 @@
       } else if (outcome.status === "original") {
         outFiles.push(file);
       } else {
-        // Fallback: pass original cleanly and inform briefly
         outFiles.push(file);
         if (outcome.error) {
           showNoticeToast(`Отправлен оригинал (${outcome.error})`, "warn", 3200);

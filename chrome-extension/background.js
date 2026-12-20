@@ -12,6 +12,16 @@ const DEFAULT_SETTINGS = {
   excludedHosts: []
 };
 
+// Deduplicate simultaneous triggers from Chrome `commands` + in-page RU/EN keydown fallback.
+const recentCommandTimestamps = new Map();
+function isDuplicateTrigger(key, windowMs = 1200) {
+  const now = Date.now();
+  const prev = recentCommandTimestamps.get(key) || 0;
+  if (now - prev < windowMs) return true;
+  recentCommandTimestamps.set(key, now);
+  return false;
+}
+
 async function getSettings() {
   return new Promise((resolve) => {
     chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS), (res) => {
@@ -89,16 +99,58 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(setupExtension);
 setupExtension();
 
-// MARK: - Helper: In-Page Toast & OS Notifications
+// MARK: - Reliable Tab Resolution (MV3 Service Worker Safe)
+
+function isHttpUrl(url) {
+  return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
+}
+
+async function resolveActiveWebTab(preferredTab = null) {
+  if (preferredTab && isHttpUrl(preferredTab.url)) {
+    return preferredTab;
+  }
+
+  // 1) Active tab in last focused window (works reliably inside MV3 Service Worker & Side Panel).
+  const activeLast = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const firstActive = activeLast.find((t) => isHttpUrl(t.url));
+  if (firstActive) return firstActive;
+
+  // 2) If active tab is SlimVid opened in a full tab (chrome-extension://...), find most relevant HTTP tab.
+  const allTabs = await chrome.tabs.query({ lastFocusedWindow: true });
+  const httpTabs = allTabs.filter((t) => isHttpUrl(t.url));
+  if (httpTabs.length > 0) {
+    // Prefer audible video tabs first, then most recently accessed.
+    httpTabs.sort((a, b) => {
+      if (Boolean(a.audible) !== Boolean(b.audible)) return a.audible ? -1 : 1;
+      return (b.lastAccessed || 0) - (a.lastAccessed || 0);
+    });
+    return httpTabs[0];
+  }
+
+  // 3) Fallback across all browser windows.
+  const anyHttp = (await chrome.tabs.query({})).filter((t) => isHttpUrl(t.url));
+  if (anyHttp.length > 0) {
+    anyHttp.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+    return anyHttp[0];
+  }
+
+  return preferredTab || activeLast[0] || null;
+}
+
+// MARK: - In-Page Toast, Live Job Card & OS Notifications
+
+function sendTabMessageSafe(tabId, payload) {
+  if (!tabId) return;
+  chrome.tabs.sendMessage(tabId, payload).catch(() => {});
+}
 
 function sendTabToast(tabId, text, kind = "info", durationMs = 3200) {
-  if (!tabId) return;
-  chrome.tabs.sendMessage(tabId, {
+  sendTabMessageSafe(tabId, {
     type: "SLIMVID_TOAST",
     text,
     kind,
     durationMs
-  }).catch(() => {});
+  });
 }
 
 function showNotification(title, message) {
@@ -111,63 +163,56 @@ function showNotification(title, message) {
   });
 }
 
-// MARK: - Video Discovery & Web Download (Hotkeys, Context Menu, Side Panel)
+// MARK: - Video Discovery via Content Script (works on all http/https pages without extra scripting host_permissions)
 
 async function collectDirectVideoUrlsFromTab(tabId) {
   if (!tabId) return [];
   try {
+    const resp = await chrome.tabs.sendMessage(tabId, { type: "SLIMVID_SCAN_VIDEOS" });
+    if (resp && Array.isArray(resp.urls)) {
+      return resp.urls.filter(isHttpUrl);
+    }
+  } catch (_e) {}
+
+  // Fallback via scripting API if content script hasn't attached to an old tab yet.
+  try {
     const results = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
+      target: { tabId },
       func: () => {
         const urls = [];
         const add = (u) => {
-          if (typeof u === "string" && (u.startsWith("http://") || u.startsWith("https://"))) {
-            if (!urls.includes(u)) urls.push(u);
+          if (typeof u === "string" && (u.startsWith("http://") || u.startsWith("https://")) && !urls.includes(u)) {
+            urls.push(u);
           }
         };
-
-        const videos = Array.from(document.querySelectorAll("video"));
-        // Prefer currently playing or largest visible videos first.
-        videos.sort((a, b) => {
-          const aPlaying = !a.paused && !a.ended ? 1 : 0;
-          const bPlaying = !b.paused && !b.ended ? 1 : 0;
-          if (aPlaying !== bPlaying) return bPlaying - aPlaying;
-          const aArea = (a.clientWidth || 0) * (a.clientHeight || 0);
-          const bArea = (b.clientWidth || 0) * (b.clientHeight || 0);
-          return bArea - aArea;
-        });
-
-        for (const v of videos) {
+        for (const v of document.querySelectorAll("video")) {
           add(v.currentSrc);
           add(v.src);
-          for (const src of v.querySelectorAll("source")) {
-            add(src.src);
-          }
+          for (const s of v.querySelectorAll("source")) add(s.src);
         }
         return urls;
       }
     });
-    const merged = [];
-    for (const r of results || []) {
-      if (Array.isArray(r.result)) {
-        for (const u of r.result) {
-          if (!merged.includes(u)) merged.push(u);
-        }
-      }
-    }
-    return merged;
-  } catch (_err) {
+    return results?.[0]?.result || [];
+  } catch (_e) {
     return [];
   }
 }
 
-async function startDownloadFromTab(tab, opts = {}) {
-  const settings = await getSettings();
-  const targetUrl = opts.explicitUrl || tab?.url || "";
+// MARK: - Web Video Download Orchestration
 
-  if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
-    const msg = "Откройте вкладку с сайтом (http/https), чтобы скачать видео.";
-    if (tab?.id) sendTabToast(tab.id, msg, "warn", 3500);
+async function startDownloadFromTab(providedTab, opts = {}) {
+  const settings = await getSettings();
+  const explicitUrl = typeof opts.explicitUrl === "string" ? opts.explicitUrl.trim() : "";
+  const webTab = explicitUrl ? providedTab : await resolveActiveWebTab(providedTab);
+  const targetUrl = explicitUrl || webTab?.url || "";
+  const feedbackTabId = opts.feedbackTabId || webTab?.id || providedTab?.id || null;
+
+  if (!isHttpUrl(targetUrl)) {
+    const msg = "Откройте вкладку с сайтом (YouTube, TikTok, Vimeo и др.) или вставьте ссылку в SlimVid.";
+    if (feedbackTabId && opts.showInPageCard) {
+      sendTabToast(feedbackTabId, msg, "warn", 4000);
+    }
     return { ok: false, error: msg };
   }
 
@@ -176,15 +221,24 @@ async function startDownloadFromTab(tab, opts = {}) {
     : Boolean(settings.autoCompressAfterDownload);
 
   const preset = opts.preset || settings.selectedPreset || "balanced";
-  const directVideoUrls = opts.explicitUrl ? [] : await collectDirectVideoUrlsFromTab(tab?.id);
+  const directVideoUrls = explicitUrl ? [] : await collectDirectVideoUrlsFromTab(webTab?.id);
 
-  if (tab?.id && opts.showToast !== false) {
-    sendTabToast(
-      tab.id,
-      autoCompress ? "Скачиваю и сожму видео с этой страницы…" : "Скачиваю видео с этой страницы…",
-      "info",
-      3200
-    );
+  // When pasting an explicit URL manually, don't pass the SlimVid tab title as the video title.
+  const pageTitle = explicitUrl
+    ? ""
+    : (webTab?.title || "");
+
+  if (feedbackTabId && opts.showInPageCard) {
+    sendTabMessageSafe(feedbackTabId, {
+      type: "SLIMVID_DOWNLOAD_UPDATE",
+      job: {
+        id: "pending",
+        fileName: pageTitle || new URL(targetUrl).hostname,
+        status: "downloading",
+        fraction: 0,
+        statusDetail: autoCompress ? "Подготовка к скачиванию и сжатию…" : "Поиск видео на странице…"
+      }
+    });
   }
 
   try {
@@ -193,8 +247,8 @@ async function startDownloadFromTab(tab, opts = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: targetUrl,
-        referer: tab?.url || targetUrl,
-        pageTitle: tab?.title || "",
+        referer: explicitUrl ? targetUrl : (webTab?.url || targetUrl),
+        pageTitle,
         directVideoUrls,
         autoCompress,
         preset
@@ -204,53 +258,64 @@ async function startDownloadFromTab(tab, opts = {}) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const errMsg = data.error || `Ошибка запуска скачивания (${resp.status})`;
-      if (tab?.id) sendTabToast(tab.id, errMsg, "error", 4500);
+      if (feedbackTabId && opts.showInPageCard) {
+        sendTabMessageSafe(feedbackTabId, {
+          type: "SLIMVID_DOWNLOAD_UPDATE",
+          job: { id: "pending", fileName: pageTitle || "Видео", status: "failed", errorMessage: errMsg }
+        });
+      }
       showNotification("SlimVid — ошибка", errMsg);
       return { ok: false, error: errMsg };
     }
 
-    // Watch completion in background so user gets notified even if Side Panel is closed.
     if (opts.watchInBackground) {
-      watchBackgroundDownloadJob(data.id, tab?.id);
+      watchJobWithInPageUpdates(data.id, feedbackTabId, Boolean(opts.showInPageCard));
     }
 
     return { ok: true, job: data };
   } catch (_err) {
     const msg = "Локальный движок SlimVidBridge не отвечает. Запустите ./scripts/build_app.sh.";
-    if (tab?.id) sendTabToast(tab.id, msg, "error", 4500);
+    if (feedbackTabId && opts.showInPageCard) {
+      sendTabMessageSafe(feedbackTabId, {
+        type: "SLIMVID_DOWNLOAD_UPDATE",
+        job: { id: "pending", fileName: "SlimVid", status: "failed", errorMessage: msg }
+      });
+    }
     showNotification("SlimVid — мост недоступен", msg);
     return { ok: false, error: msg };
   }
 }
 
-async function watchBackgroundDownloadJob(jobId, tabId) {
-  const maxPolls = 900; // up to ~18 minutes
+async function watchJobWithInPageUpdates(jobId, tabId, showInPageCard) {
+  const maxPolls = 1800; // up to ~15 minutes at 500ms interval
   for (let i = 0; i < maxPolls; i += 1) {
-    await new Promise((r) => setTimeout(r, 1200));
+    await new Promise((r) => setTimeout(r, 500));
     try {
       const resp = await bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
       if (!resp.ok) return;
       const job = await resp.json();
 
+      if (tabId && showInPageCard) {
+        sendTabMessageSafe(tabId, { type: "SLIMVID_DOWNLOAD_UPDATE", job });
+      }
+
       if (job.status === "downloaded") {
         const size = job.originalSizeText ? ` (${job.originalSizeText})` : "";
-        const msg = `Сохранено в Downloads: ${job.outputFileName || job.fileName}${size}`;
-        showNotification("Видео скачано", msg);
-        if (tabId) sendTabToast(tabId, `✓ ${msg}`, "success", 4200);
+        showNotification(
+          "Видео скачано",
+          `Сохранено в Downloads: ${job.outputFileName || job.fileName}${size}`
+        );
         return;
       }
 
       if (job.status === "completed") {
         const msg = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})`;
         showNotification(`Скачано и сжато: ${job.outputFileName || job.fileName}`, msg);
-        if (tabId) sendTabToast(tabId, `✓ Скачано и сжато: ${msg}`, "success", 4200);
         return;
       }
 
       if (job.status === "failed") {
-        const err = job.errorMessage || "Не удалось скачать видео.";
-        showNotification("SlimVid — ошибка скачивания", err);
-        if (tabId) sendTabToast(tabId, err, "error", 5000);
+        showNotification("SlimVid — ошибка скачивания", job.errorMessage || "Не удалось скачать видео.");
         return;
       }
 
@@ -263,29 +328,43 @@ async function watchBackgroundDownloadJob(jobId, tabId) {
   }
 }
 
+async function handleToggleAutoCompress(tabId) {
+  const settings = await getSettings();
+  const next = !settings.autoCompressUploads;
+  await chrome.storage.local.set({ autoCompressUploads: next });
+  if (tabId) {
+    sendTabToast(
+      tabId,
+      next
+        ? "Автосжатие при отправке видео на сайты: ВКЛ"
+        : "Автосжатие при отправке видео на сайты: ВЫКЛ",
+      next ? "success" : "info",
+      2600
+    );
+  }
+}
+
 // MARK: - Keyboard Commands & Context Menu Listeners
 
 chrome.commands.onCommand.addListener(async (command) => {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (isDuplicateTrigger(command)) return;
+  const tab = await resolveActiveWebTab();
 
   if (command === "download-current-tab") {
-    await startDownloadFromTab(tab, { watchInBackground: true, showToast: true });
+    await startDownloadFromTab(tab, {
+      watchInBackground: true,
+      showInPageCard: true,
+      feedbackTabId: tab?.id
+    });
   } else if (command === "download-and-compress-tab") {
-    await startDownloadFromTab(tab, { forceAutoCompress: true, watchInBackground: true, showToast: true });
+    await startDownloadFromTab(tab, {
+      forceAutoCompress: true,
+      watchInBackground: true,
+      showInPageCard: true,
+      feedbackTabId: tab?.id
+    });
   } else if (command === "toggle-auto-compress") {
-    const settings = await getSettings();
-    const next = !settings.autoCompressUploads;
-    await chrome.storage.local.set({ autoCompressUploads: next });
-    if (tab?.id) {
-      sendTabToast(
-        tab.id,
-        next
-          ? "Автосжатие видео при отправке на сайты: ВКЛ"
-          : "Автосжатие видео при отправке на сайты: ВЫКЛ",
-        next ? "success" : "info",
-        2600
-      );
-    }
+    await handleToggleAutoCompress(tab?.id);
   }
 });
 
@@ -296,21 +375,23 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       explicitUrl,
       forceAutoCompress: false,
       watchInBackground: true,
-      showToast: true
+      showInPageCard: true,
+      feedbackTabId: tab?.id
     });
   } else if (info.menuItemId === "slimvid-download-compress") {
     await startDownloadFromTab(tab, {
       explicitUrl,
       forceAutoCompress: true,
       watchInBackground: true,
-      showToast: true
+      showInPageCard: true,
+      feedbackTabId: tab?.id
     });
   }
 });
 
-// MARK: - Runtime Messages from Side Panel / Content Script
+// MARK: - Runtime Messages from Side Panel & Content Script
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
 
   if (msg.type === "NOTIFY_BATCH_DONE") {
@@ -325,17 +406,89 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "GET_TARGET_WEB_TAB") {
+    resolveActiveWebTab().then((tab) => {
+      sendResponse(tab ? { id: tab.id, url: tab.url, title: tab.title } : null);
+    });
+    return true;
+  }
+
   if (msg.type === "DOWNLOAD_ACTIVE_TAB") {
     (async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      const result = await startDownloadFromTab(tab, {
-        explicitUrl: msg.url || undefined,
+      const result = await startDownloadFromTab(null, {
+        explicitUrl: msg.url || "",
         forceAutoCompress: msg.autoCompress,
         preset: msg.preset,
         watchInBackground: false,
-        showToast: false
+        showInPageCard: false
       });
       sendResponse(result);
+    })();
+    return true;
+  }
+
+  // Triggered by physical-key fallback in upload_interceptor.js (works on Russian & English keyboard layouts!).
+  if (msg.type === "HOTKEY_COMMAND") {
+    const cmd = msg.command;
+    if (isDuplicateTrigger(cmd)) {
+      sendResponse({ ok: true, deduped: true });
+      return true;
+    }
+    const senderTab = sender?.tab || null;
+    (async () => {
+      if (cmd === "download-current-tab") {
+        await startDownloadFromTab(senderTab, {
+          watchInBackground: true,
+          showInPageCard: true,
+          feedbackTabId: senderTab?.id
+        });
+      } else if (cmd === "download-and-compress-tab") {
+        await startDownloadFromTab(senderTab, {
+          forceAutoCompress: true,
+          watchInBackground: true,
+          showInPageCard: true,
+          feedbackTabId: senderTab?.id
+        });
+      } else if (cmd === "toggle-auto-compress") {
+        await handleToggleAutoCompress(senderTab?.id);
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  // Actions clicked right on the floating in-page download card (Compress / Copy / Finder / Cancel)
+  if (msg.type === "INPAGE_JOB_ACTION") {
+    const { jobId, action } = msg;
+    const senderTabId = sender?.tab?.id;
+    (async () => {
+      try {
+        if (action === "cancel") {
+          await bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+          sendResponse({ ok: true });
+        } else if (action === "copy") {
+          const r = await bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}/copy`, { method: "POST" });
+          sendResponse({ ok: r.ok });
+        } else if (action === "reveal") {
+          const r = await bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}/reveal`, { method: "POST" });
+          sendResponse({ ok: r.ok });
+        } else if (action === "compress") {
+          const settings = await getSettings();
+          const r = await bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}/compress`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ preset: settings.selectedPreset || "balanced" })
+          });
+          if (r.ok) {
+            watchJobWithInPageUpdates(jobId, senderTabId, true);
+          }
+          sendResponse({ ok: r.ok });
+        } else {
+          sendResponse({ ok: false });
+        }
+      } catch (_e) {
+        sendResponse({ ok: false });
+      }
     })();
     return true;
   }
@@ -489,7 +642,7 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
 
-    const chunkSize = 1536 * 1024; // 1.5 MB per chunk -> constant ~3 MB RAM
+    const chunkSize = 1536 * 1024;
     let offset = 0;
 
     while (offset < totalSize && !cancelled && !disconnected) {

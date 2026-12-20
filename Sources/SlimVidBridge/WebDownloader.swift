@@ -340,7 +340,10 @@ final class WebDownloader: @unchecked Sendable {
         let title = Self.sanitizeTitle(fallbackTitle)
         let outURL = stagingDirectory.appendingPathComponent("\(title).mp4")
 
-        var args: [String] = ["-hide_banner", "-nostdin", "-y", "-v", "error"]
+        var args: [String] = [
+            "-hide_banner", "-nostdin", "-y", "-v", "error",
+            "-user_agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        ]
         if let referer, Self.isHTTPURL(referer) {
             args += ["-headers", "Referer: \(referer)\r\n"]
         }
@@ -526,11 +529,16 @@ final class WebDownloader: @unchecked Sendable {
             .filter { !$0.isEmpty }
         if let errLine = lines.last(where: { $0.hasPrefix("ERROR:") }) {
             let trimmed = errLine.replacingOccurrences(of: "ERROR:", with: "").trimmingCharacters(in: .whitespaces)
-            if trimmed.localizedCaseInsensitiveContains("Unsupported URL") {
+            if trimmed.localizedCaseInsensitiveContains("Unsupported URL") || trimmed.localizedCaseInsensitiveContains("No video formats found") {
                 return "На этой странице не найдено поддерживаемое видео."
             }
             if trimmed.localizedCaseInsensitiveContains("DRM") {
                 return "Это видео защищено DRM — его нельзя скачать."
+            }
+            if trimmed.localizedCaseInsensitiveContains("login required")
+                || trimmed.localizedCaseInsensitiveContains("Sign in to confirm")
+                || trimmed.localizedCaseInsensitiveContains("cookies") {
+                return "Сайт требует авторизацию для этого видео (приватный пост или проверка аккаунта)."
             }
             return trimmed
         }
