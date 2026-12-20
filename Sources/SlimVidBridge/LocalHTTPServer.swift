@@ -81,7 +81,6 @@ final class LocalHTTPServer: @unchecked Sendable {
                 continue
             }
 
-            // Never trigger SIGPIPE when a browser tab closes abruptly.
             var noSigPipe: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
@@ -117,15 +116,13 @@ final class LocalHTTPServer: @unchecked Sendable {
             return
         }
 
-        let corsOrigin = origin // Either nil or "chrome-extension://..."
+        let corsOrigin = origin
 
-        // Handle CORS preflight without requiring token (browsers omit custom headers on OPTIONS).
         if parsed.method == "OPTIONS" {
             sendEmpty(fd: fd, status: 204, statusText: "No Content", corsOrigin: corsOrigin)
             return
         }
 
-        // Authenticate every API request using per-install secret token.
         let providedToken = parsed.headers["x-slimvid-token"] ?? parsed.query["token"] ?? ""
         guard constantTimeEquals(providedToken, authToken) else {
             sendJSON(
@@ -165,17 +162,126 @@ final class LocalHTTPServer: @unchecked Sendable {
         case ("POST", "/api/compress"):
             handleUploadAndCompress(fd: fd, request: parsed, corsOrigin: corsOrigin)
 
+        case ("POST", "/api/download"):
+            handleWebDownload(fd: fd, request: parsed, corsOrigin: corsOrigin)
+
+        case ("POST", "/api/upload/init"):
+            handleChunkedUploadInit(fd: fd, request: parsed, corsOrigin: corsOrigin)
+
         case ("POST", "/api/jobs/clear"):
             state.clearFinishedJobs()
             sendJSON(fd: fd, status: 200, statusText: "OK", body: #"{"ok":true}"#, corsOrigin: corsOrigin)
 
         default:
-            handleJobActionRoute(fd: fd, request: parsed, corsOrigin: corsOrigin)
+            if parsed.path.hasPrefix("/api/upload/") {
+                handleChunkedUploadRoute(fd: fd, request: parsed, corsOrigin: corsOrigin)
+            } else {
+                handleJobActionRoute(fd: fd, request: parsed, corsOrigin: corsOrigin)
+            }
         }
     }
 
+    // MARK: - Web Video Download
+
+    private func handleWebDownload(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        guard let bodyData = readBoundedBody(fd: fd, request: request, maxBytes: 1_048_576),
+              let payload = try? JSONDecoder().decode(DownloadRequestDTO.self, from: bodyData) else {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: #"{"error":"Некорректный запрос скачивания"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        do {
+            let dto = try state.enqueueWebDownload(request: payload)
+            sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
+        } catch {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
+        }
+    }
+
+    // MARK: - Chunked Upload Endpoints (Variant A)
+
+    private func handleChunkedUploadInit(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        let rawFileName = request.headers["x-file-name"]?.removingPercentEncoding ?? "video.mov"
+        let safeFileName = sanitizeFileName(rawFileName)
+        let ext = (safeFileName as NSString).pathExtension.lowercased()
+        guard SupportedVideoFormats.extensions.contains(ext) else {
+            sendJSON(
+                fd: fd,
+                status: 400,
+                statusText: "Bad Request",
+                body: #"{"error":"Неподдерживаемый формат видео"}"#,
+                corsOrigin: corsOrigin
+            )
+            return
+        }
+
+        let preset = CompressionPreset(rawValue: request.headers["x-preset"] ?? "") ?? .balanced
+        let kind = request.headers["x-job-kind"] == "intercept" ? "intercept" : "compress"
+        let saveToDownloads = request.headers["x-save-to-downloads"]?.lowercased() != "false"
+
+        do {
+            let uploadID = try state.startChunkedUpload(
+                fileName: safeFileName,
+                preset: preset,
+                kind: kind,
+                saveToDownloads: saveToDownloads
+            )
+            sendJSON(fd: fd, status: 200, statusText: "OK", body: #"{"uploadId":"\#(uploadID.uuidString)"}"#, corsOrigin: corsOrigin)
+        } catch {
+            sendJSON(fd: fd, status: 500, statusText: "Internal Server Error", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
+        }
+    }
+
+    private func handleChunkedUploadRoute(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        let prefix = "/api/upload/"
+        let remainder = String(request.path.dropFirst(prefix.count))
+        let parts = remainder.split(separator: "/").map(String.init)
+
+        guard let idStr = parts.first, let uploadID = UUID(uuidString: idStr) else {
+            sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Invalid upload ID"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        if request.method == "DELETE", parts.count == 1 {
+            state.abortChunkedUpload(uploadID: uploadID)
+            sendJSON(fd: fd, status: 200, statusText: "OK", body: #"{"ok":true}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        guard request.method == "POST", parts.count == 2 else {
+            sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Not found"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        switch parts[1] {
+        case "chunk":
+            guard let chunkData = readBoundedBody(fd: fd, request: request, maxBytes: 32 * 1024 * 1024) else {
+                sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: #"{"error":"Не удалось прочитать фрагмент файла"}"#, corsOrigin: corsOrigin)
+                return
+            }
+            do {
+                try state.appendChunk(uploadID: uploadID, data: chunkData)
+                sendJSON(fd: fd, status: 200, statusText: "OK", body: #"{"ok":true}"#, corsOrigin: corsOrigin)
+            } catch {
+                sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
+            }
+
+        case "finish":
+            do {
+                let dto = try state.finishChunkedUpload(uploadID: uploadID)
+                sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
+            } catch {
+                sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
+            }
+
+        default:
+            sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Unknown upload action"}"#, corsOrigin: corsOrigin)
+        }
+    }
+
+    // MARK: - Job Actions
+
     private func handleJobActionRoute(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
-        // Matches /api/jobs/<id>/<action> or DELETE /api/jobs/<id>
         let prefix = "/api/jobs/"
         guard request.path.hasPrefix(prefix) else {
             sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Not found"}"#, corsOrigin: corsOrigin)
@@ -184,9 +290,23 @@ final class LocalHTTPServer: @unchecked Sendable {
         let remainder = String(request.path.dropFirst(prefix.count))
         let parts = remainder.split(separator: "/").map(String.init)
 
+        if request.method == "GET", parts.count == 1 {
+            if let dto = state.jobDTO(idString: parts[0]) {
+                sendJSON(fd: fd, status: 200, statusText: "OK", encodable: dto, corsOrigin: corsOrigin)
+            } else {
+                sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Job not found"}"#, corsOrigin: corsOrigin)
+            }
+            return
+        }
+
         if request.method == "DELETE", parts.count == 1 {
             let ok = state.removeJob(idString: parts[0])
             sendJSON(fd: fd, status: ok ? 200 : 404, statusText: ok ? "OK" : "Not Found", body: ok ? #"{"ok":true}"# : #"{"error":"Job not found"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        if request.method == "GET", parts.count == 2, parts[1] == "download" {
+            handleJobFileDownload(fd: fd, jobID: parts[0], request: request, corsOrigin: corsOrigin)
             return
         }
 
@@ -204,6 +324,17 @@ final class LocalHTTPServer: @unchecked Sendable {
                 sendJSON(fd: fd, status: 200, statusText: "OK", encodable: dto, corsOrigin: corsOrigin)
             } else {
                 sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Job not found"}"#, corsOrigin: corsOrigin)
+            }
+
+        case "compress":
+            let bodyData = readBoundedBody(fd: fd, request: request, maxBytes: 65_536)
+            let reqDTO = bodyData.flatMap { try? JSONDecoder().decode(CompressDownloadedRequestDTO.self, from: $0) }
+            let preset = CompressionPreset(rawValue: reqDTO?.preset ?? "") ?? .balanced
+            do {
+                let dto = try state.compressDownloadedJob(idString: jobID, preset: preset)
+                sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
+            } catch {
+                sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
             }
 
         case "copy":
@@ -233,6 +364,75 @@ final class LocalHTTPServer: @unchecked Sendable {
         }
     }
 
+    private func handleJobFileDownload(fd: Int32, jobID: String, request: ParsedHTTPRequest, corsOrigin: String?) {
+        guard let url = state.outputURL(forJobID: jobID),
+              FileManager.default.fileExists(atPath: url.path(percentEncoded: false)),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path(percentEncoded: false)),
+              let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
+              totalSize > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Готовый файл не найден"}"#, corsOrigin: corsOrigin)
+            return
+        }
+        defer { try? handle.close() }
+
+        var startByte: Int64 = 0
+        var endByte: Int64 = totalSize - 1
+        var isRange = false
+
+        if let rangeHeader = request.headers["range"], rangeHeader.hasPrefix("bytes=") {
+            let spec = String(rangeHeader.dropFirst("bytes=".count))
+            let bounds = spec.split(separator: "-", omittingEmptySubsequences: false)
+            if bounds.count == 2 {
+                if let s = Int64(bounds[0]) {
+                    startByte = max(0, min(s, totalSize - 1))
+                    if let e = Int64(bounds[1]) {
+                        endByte = max(startByte, min(e, totalSize - 1))
+                    } else {
+                        endByte = totalSize - 1
+                    }
+                    isRange = true
+                }
+            }
+        }
+
+        let length = endByte - startByte + 1
+        let statusLine = isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+        let encodedName = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video_compressed.mp4"
+
+        var header = statusLine
+        header += "Content-Type: video/mp4\r\n"
+        header += "Content-Length: \(length)\r\n"
+        header += "Accept-Ranges: bytes\r\n"
+        header += "X-Total-Size: \(totalSize)\r\n"
+        header += "X-Output-File-Name: \(encodedName)\r\n"
+        if isRange {
+            header += "Content-Range: bytes \(startByte)-\(endByte)/\(totalSize)\r\n"
+        }
+        header += "Connection: close\r\n"
+        if let corsOrigin {
+            header += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
+            header += "Access-Control-Expose-Headers: X-Total-Size, X-Output-File-Name, Content-Range\r\n"
+            header += "Vary: Origin\r\n"
+        }
+        header += "\r\n"
+
+        guard writeAll(fd: fd, data: Data(header.utf8)) else { return }
+
+        do {
+            try handle.seek(toOffset: UInt64(startByte))
+            var remaining = length
+            while remaining > 0 {
+                let toRead = Int(min(Int64(262_144), remaining))
+                guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else { break }
+                if !writeAll(fd: fd, data: chunk) { break }
+                remaining -= Int64(chunk.count)
+            }
+        } catch {}
+    }
+
+    // MARK: - Single-Request Stream Upload (/api/compress)
+
     private func handleUploadAndCompress(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
         guard let lengthStr = request.headers["content-length"],
               let contentLength = Int64(lengthStr),
@@ -241,7 +441,7 @@ final class LocalHTTPServer: @unchecked Sendable {
             return
         }
 
-        let maxUploadBytes: Int64 = 20 * 1024 * 1024 * 1024 // 20 GB sanity cap
+        let maxUploadBytes: Int64 = 20 * 1024 * 1024 * 1024
         guard contentLength <= maxUploadBytes else {
             sendJSON(fd: fd, status: 413, statusText: "Payload Too Large", body: #"{"error":"Файл слишком большой"}"#, corsOrigin: corsOrigin)
             return
@@ -281,7 +481,6 @@ final class LocalHTTPServer: @unchecked Sendable {
         var remaining = contentLength
         var writeFailed = false
 
-        // Write any initial body bytes that arrived in the same packet as HTTP headers.
         if !request.initialBody.isEmpty {
             let sliceCount = Int(min(Int64(request.initialBody.count), remaining))
             do {
@@ -292,7 +491,7 @@ final class LocalHTTPServer: @unchecked Sendable {
             }
         }
 
-        let chunkSize = 262_144 // 256 KB constant memory buffer
+        let chunkSize = 262_144
         var buffer = [UInt8](repeating: 0, count: chunkSize)
 
         while remaining > 0 && !writeFailed {
@@ -337,8 +536,7 @@ final class LocalHTTPServer: @unchecked Sendable {
             sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
         } catch {
             try? FileManager.default.removeItem(at: tempUploadURL)
-            let escaped = error.localizedDescription.replacingOccurrences(of: "\"", with: "\\\"")
-            sendJSON(fd: fd, status: 503, statusText: "Service Unavailable", body: #"{"error":"\#(escaped)"}"#, corsOrigin: corsOrigin)
+            sendJSON(fd: fd, status: 503, statusText: "Service Unavailable", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
         }
     }
 
@@ -352,8 +550,44 @@ final class LocalHTTPServer: @unchecked Sendable {
         let initialBody: Data
     }
 
+    private func readBoundedBody(fd: Int32, request: ParsedHTTPRequest, maxBytes: Int) -> Data? {
+        let contentLength = Int(request.headers["content-length"] ?? "0") ?? 0
+        if contentLength == 0 {
+            return Data()
+        }
+        guard contentLength > 0, contentLength <= maxBytes else { return nil }
+
+        if request.headers["expect"]?.lowercased() == "100-continue" {
+            _ = writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+        }
+
+        var result = Data(capacity: contentLength)
+        if !request.initialBody.isEmpty {
+            let take = min(request.initialBody.count, contentLength)
+            result.append(request.initialBody.prefix(take))
+        }
+
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while result.count < contentLength {
+            let toRead = min(buffer.count, contentLength - result.count)
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 {
+                return nil
+            }
+            result.append(buffer, count: n)
+        }
+        return result
+    }
+
     private func readHTTPRequestHeaders(fd: Int32) -> ParsedHTTPRequest? {
-        let delimiter = Data([13, 10, 13, 10]) // \r\n\r\n
+        let delimiter = Data([13, 10, 13, 10])
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 8192)
         let maxHeaderBytes = 65_536
@@ -438,6 +672,15 @@ final class LocalHTTPServer: @unchecked Sendable {
         return name.isEmpty ? "video.mov" : name
     }
 
+    private func errorJSON(_ message: String) -> String {
+        let dict = ["error": message]
+        if let data = try? JSONEncoder().encode(dict),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return #"{"error":"Ошибка"}"#
+    }
+
     private func sendJSON<T: Encodable>(fd: Int32, status: Int, statusText: String, encodable: T, corsOrigin: String?) {
         let encoder = JSONEncoder()
         let bodyData = (try? encoder.encode(encodable)) ?? Data("{}".utf8)
@@ -469,7 +712,8 @@ final class LocalHTTPServer: @unchecked Sendable {
         if let corsOrigin {
             header += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
             header += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-            header += "Access-Control-Allow-Headers: Content-Type, X-SlimVid-Token, X-File-Name, X-Preset\r\n"
+            header += "Access-Control-Allow-Headers: Content-Type, X-SlimVid-Token, X-File-Name, X-Preset, X-Job-Kind, X-Save-To-Downloads, Range\r\n"
+            header += "Access-Control-Expose-Headers: X-Total-Size, X-Output-File-Name, Content-Range\r\n"
             header += "Access-Control-Max-Age: 86400\r\n"
             header += "Vary: Origin\r\n"
         }

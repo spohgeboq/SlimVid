@@ -1,19 +1,22 @@
 {
   "manifest_version": 3,
-  "name": "SlimVid — Сжатие видео",
+  "name": "SlimVid — Сжатие и сохранение видео",
   "short_name": "SlimVid",
-  "version": "1.0.0",
-  "description": "Быстрое локальное сжатие видео перетаскиванием без видимой потери качества (локальный FFmpeg libx264 CRF 24).",
+  "version": "1.1.0",
+  "description": "Локальное сжатие видео перетаскиванием, автосжатие при отправке на сайты и сохранение видео с любых страниц по горячей клавише.",
   "permissions": [
     "sidePanel",
     "notifications",
-    "storage"
+    "storage",
+    "tabs",
+    "scripting",
+    "contextMenus"
   ],
   "host_permissions": [
     "http://127.0.0.1:17842/*"
   ],
   "action": {
-    "default_title": "SlimVid — Сжать видео",
+    "default_title": "SlimVid — Сжать или скачать видео",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
@@ -26,6 +29,53 @@
   },
   "background": {
     "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "upload_interceptor.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/icon48.png",
+        "icons/icon128.png"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ],
+  "commands": {
+    "download-current-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "Скачать видео с текущей вкладки"
+    },
+    "download-and-compress-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+C",
+        "mac": "Alt+Shift+C"
+      },
+      "description": "Скачать и сразу сжать видео с текущей вкладки"
+    },
+    "toggle-auto-compress": {
+      "suggested_key": {
+        "default": "Alt+Shift+A",
+        "mac": "Alt+Shift+A"
+      },
+      "description": "Вкл/выкл автосжатие при отправке видео на сайты"
+    }
   },
   "icons": {
     "16": "icons/icon16.png",

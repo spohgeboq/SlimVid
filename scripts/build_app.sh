@@ -63,7 +63,7 @@ fi
 BRIDGE_TOKEN="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 cat > "$CHROME_EXT_DIR/bridge_config.js" <<EOF
 // Auto-generated locally by scripts/build_app.sh — pairs the Chrome extension with local SlimVidBridge.
-window.SLIMVID_BRIDGE_CONFIG = {
+globalThis.SLIMVID_BRIDGE_CONFIG = {
   baseUrl: "http://127.0.0.1:${BRIDGE_PORT}",
   token: "${BRIDGE_TOKEN}"
 };

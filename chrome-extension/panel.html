@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SlimVid — Сжатие видео</title>
+  <title>SlimVid — Сжатие и сохранение видео</title>
   <link rel="stylesheet" href="panel.css" />
 </head>
 <body>
@@ -35,6 +35,37 @@
       </div>
 
       <p id="preset-subtitle" class="preset-subtitle">Родное разрешение и FPS · CRF 24 · как оригинал</p>
+
+      <!-- Web Video Download Strip -->
+      <div class="web-dl-box">
+        <div class="web-dl-row">
+          <button id="download-tab-btn" class="btn btn-primary btn-sm web-dl-main" title="Скачать видео с текущей вкладки (⌥⇧S)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <path d="M8 2.5V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>С вкладки</span>
+            <kbd class="kbd-inline">⌥⇧S</kbd>
+          </button>
+
+          <form id="url-form" class="url-form">
+            <input
+              id="url-input"
+              type="url"
+              class="url-input"
+              placeholder="или вставьте ссылку…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="url-submit-btn" type="submit" class="btn btn-secondary btn-sm url-go" title="Скачать по ссылке">↓</button>
+          </form>
+        </div>
+
+        <label class="mini-check" title="Сразу сжимать скачанное видео выбранным пресетом (горячая клавиша ⌥⇧C всегда скачивает и сжимает)">
+          <input id="auto-compress-dl" type="checkbox" />
+          <span>Сжимать сразу после скачивания</span>
+          <kbd class="kbd-muted">⌥⇧C</kbd>
+        </label>
+      </div>
     </header>
 
     <div id="banner" class="banner hidden" role="status">
@@ -45,7 +76,7 @@
     <div id="offline-banner" class="offline-banner hidden" role="alert">
       <div class="offline-body">
         <strong>Локальный движок не отвечает</strong>
-        <span>Убедитесь, что установлен и запущен локальный сервис <code>SlimVidBridge</code> (автозапуск настроен скриптом <code>build_app.sh</code>).</span>
+        <span>Убедитесь, что запущен локальный сервис <code>SlimVidBridge</code> (скрипт <code>./scripts/build_app.sh</code>).</span>
       </div>
       <button id="retry-connect-btn" class="btn btn-secondary btn-sm">Повторить</button>
     </div>
@@ -58,7 +89,10 @@
           <h1 class="empty-title">Перетащите видео сюда</h1>
           <p class="empty-sub">MOV, MP4, M4V, MKV, WEBM · можно сразу пачкой</p>
           <button id="pick-files-btn" class="btn btn-primary">Выбрать файлы…</button>
-          <p class="empty-hint">Сжимает локальный <code>ffmpeg-full</code> на полной скорости Mac.<br/>После сжатия кнопка «Копировать» позволяет сразу нажать <strong>⌘V</strong> в Telegram, Notion или Gmail.</p>
+          <p class="empty-hint">
+            <strong>⌥⇧S</strong> скачать с сайта · <strong>⌥⇧C</strong> скачать и сжать.<br/>
+            Отправка видео в Telegram Web / Notion / Gmail сжимается на лету.
+          </p>
         </div>
       </section>
 
@@ -66,7 +100,7 @@
       <section id="queue-state" class="queue-section hidden">
         <div class="queue-toolbar">
           <div class="queue-toolbar-left">
-            <button id="add-more-btn" class="btn btn-secondary btn-sm">+ Выбрать файлы…</button>
+            <button id="add-more-btn" class="btn btn-secondary btn-sm">+ Файлы…</button>
             <span class="toolbar-hint">или перетащите ещё</span>
           </div>
           <span id="queue-counter" class="queue-counter"></span>
@@ -77,12 +111,24 @@
     </main>
 
     <footer class="footer">
-      <div class="footer-left">
-        <span id="output-dir-label" class="footer-meta" title="Папка сохранения готовых MP4">Сохранение: ~/Downloads</span>
-        <span id="saved-total" class="saved-total hidden"></span>
+      <div class="footer-top">
+        <label class="switch-row" title="Автоматически сжимать видео на лету при прикреплении или перетаскивании в Telegram Web, Notion, Gmail и другие сайты (⌥⇧A)">
+          <input id="auto-intercept-toggle" type="checkbox" class="switch-input" checked />
+          <span class="switch-track"></span>
+          <span class="switch-label">Автосжатие при отправке на сайты</span>
+          <kbd class="kbd-muted">⌥⇧A</kbd>
+        </label>
+        <button id="site-exclude-btn" class="site-pill hidden" title="Включить или отключить автосжатие для текущего сайта"></button>
       </div>
-      <div class="footer-right">
-        <button id="clear-btn" class="btn btn-secondary btn-sm hidden" title="Убрать завершённые (⌘K)">Очистить</button>
+
+      <div class="footer-bottom">
+        <div class="footer-left">
+          <span id="output-dir-label" class="footer-meta" title="Папка сохранения">~/Downloads</span>
+          <span id="saved-total" class="saved-total hidden"></span>
+        </div>
+        <div class="footer-right">
+          <button id="clear-btn" class="btn btn-secondary btn-sm hidden" title="Убрать завершённые (⌘K)">Очистить</button>
+        </div>
       </div>
     </footer>
 

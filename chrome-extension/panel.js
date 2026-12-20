@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const CFG = window.SLIMVID_BRIDGE_CONFIG || {
+  const CFG = globalThis.SLIMVID_BRIDGE_CONFIG || {
     baseUrl: "http://127.0.0.1:17842",
     token: ""
   };
@@ -35,6 +35,13 @@
   const openTabBtn = document.getElementById("open-tab-btn");
   const segBtns = Array.from(document.querySelectorAll(".seg-btn"));
   const presetSubtitle = document.getElementById("preset-subtitle");
+  const downloadTabBtn = document.getElementById("download-tab-btn");
+  const urlForm = document.getElementById("url-form");
+  const urlInput = document.getElementById("url-input");
+  const urlSubmitBtn = document.getElementById("url-submit-btn");
+  const autoCompressDlCheck = document.getElementById("auto-compress-dl");
+  const autoInterceptToggle = document.getElementById("auto-intercept-toggle");
+  const siteExcludeBtn = document.getElementById("site-exclude-btn");
   const bannerEl = document.getElementById("banner");
   const bannerText = document.getElementById("banner-text");
   const bannerClose = document.getElementById("banner-close");
@@ -55,6 +62,11 @@
 
   // State
   let selectedPreset = "balanced";
+  let autoCompressAfterDownload = false;
+  let autoCompressUploads = true;
+  let excludedHosts = [];
+  let activeTabHost = null;
+
   let bridgeConnected = false;
   let bridgeReady = false;
   let eventSource = null;
@@ -62,17 +74,12 @@
   let bannerTimer = null;
   let dragDepth = 0;
 
-  // Map of server job ID -> job DTO
   const serverJobs = new Map();
-  // Map of temporary client upload ID -> uploading placeholder object
   const uploadingJobs = new Map();
-  // Map of job ID (or temp ID) -> dataURL thumbnail
   const thumbnails = new Map();
-  // Map of job ID -> copied state timestamp timer
   const copiedTimers = new Map();
   const copiedJobIds = new Set();
 
-  // Batch completion notification tracking
   let prevActiveCount = 0;
   let batchCompleted = [];
 
@@ -83,13 +90,81 @@
     openTabBtn.classList.add("hidden");
   }
 
-  // Restore saved preset
+  // Restore saved settings
   if (chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get(["selectedPreset"], (res) => {
-      if (res && res.selectedPreset && PRESETS[res.selectedPreset]) {
-        setPreset(res.selectedPreset, false);
+    chrome.storage.local.get(
+      ["selectedPreset", "autoCompressAfterDownload", "autoCompressUploads", "excludedHosts"],
+      (res) => {
+        if (!res) return;
+        if (res.selectedPreset && PRESETS[res.selectedPreset]) {
+          setPreset(res.selectedPreset, false);
+        }
+        if (typeof res.autoCompressAfterDownload === "boolean") {
+          autoCompressAfterDownload = res.autoCompressAfterDownload;
+          autoCompressDlCheck.checked = autoCompressAfterDownload;
+        }
+        if (typeof res.autoCompressUploads === "boolean") {
+          autoCompressUploads = res.autoCompressUploads;
+          autoInterceptToggle.checked = autoCompressUploads;
+        }
+        if (Array.isArray(res.excludedHosts)) {
+          excludedHosts = res.excludedHosts;
+        }
+        refreshActiveTabHost();
+      }
+    );
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      if (changes.autoCompressUploads) {
+        autoCompressUploads = Boolean(changes.autoCompressUploads.newValue);
+        autoInterceptToggle.checked = autoCompressUploads;
+      }
+      if (changes.excludedHosts) {
+        excludedHosts = Array.isArray(changes.excludedHosts.newValue)
+          ? changes.excludedHosts.newValue
+          : [];
+        updateSiteExcludePill();
       }
     });
+  }
+
+  function refreshActiveTabHost() {
+    if (!chrome.tabs) return;
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const urlStr = tabs?.[0]?.url || "";
+      if (urlStr.startsWith("http://") || urlStr.startsWith("https://")) {
+        try {
+          activeTabHost = new URL(urlStr).hostname;
+        } catch (_e) {
+          activeTabHost = null;
+        }
+      } else {
+        activeTabHost = null;
+      }
+      updateSiteExcludePill();
+    });
+  }
+
+  if (chrome.tabs && chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener(() => refreshActiveTabHost());
+    chrome.tabs.onUpdated.addListener((_id, info) => {
+      if (info.url) refreshActiveTabHost();
+    });
+  }
+
+  function updateSiteExcludePill() {
+    if (!activeTabHost) {
+      siteExcludeBtn.classList.add("hidden");
+      return;
+    }
+    const excluded = excludedHosts.includes(activeTabHost);
+    siteExcludeBtn.classList.remove("hidden");
+    siteExcludeBtn.classList.toggle("excluded", excluded);
+    siteExcludeBtn.textContent = excluded ? `Выкл: ${activeTabHost}` : activeTabHost;
+    siteExcludeBtn.title = excluded
+      ? `Включить автосжатие обратно на ${activeTabHost}`
+      : `Исключить ${activeTabHost} из автосжатия при отправке`;
   }
 
   function setPreset(key, persist = true) {
@@ -133,7 +208,13 @@
   }
 
   function isActiveStatus(status) {
-    return status === "uploading" || status === "queued" || status === "probing" || status === "compressing";
+    return (
+      status === "uploading" ||
+      status === "queued" ||
+      status === "downloading" ||
+      status === "probing" ||
+      status === "compressing"
+    );
   }
 
   // MARK: - Bridge Connection & SSE
@@ -149,21 +230,22 @@
     setStatus("connecting", "Подключение…");
     try {
       const resp = await apiFetch("/api/health");
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
-      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const health = await resp.json();
       bridgeConnected = true;
       bridgeReady = Boolean(health.ffmpegReady);
 
       if (health.outputDirectory) {
         const shortDir = health.outputDirectory.replace(/^\/Users\/[^/]+/, "~");
-        outputDirLabel.textContent = `Сохранение: ${shortDir}`;
-        outputDirLabel.title = health.outputDirectory;
+        outputDirLabel.textContent = shortDir;
+        outputDirLabel.title = `Папка сохранения: ${health.outputDirectory}`;
       }
 
       if (health.ffmpegReady) {
-        setStatus("ready", health.ffmpegVersion || "FFmpeg готов", health.ffmpegPath || "");
+        const tipParts = [health.ffmpegPath || ""];
+        if (health.ytDlpVersion) tipParts.push(health.ytDlpVersion);
+        else tipParts.push("yt-dlp не установлен (brew install yt-dlp)");
+        setStatus("ready", health.ffmpegVersion || "FFmpeg готов", tipParts.filter(Boolean).join(" · "));
         offlineBanner.classList.add("hidden");
       } else {
         setStatus("error", "Нет FFmpeg", health.error || "");
@@ -171,19 +253,23 @@
         offlineBanner.classList.add("hidden");
       }
 
-      pickFilesBtn.disabled = !bridgeReady;
-      addMoreBtn.disabled = !bridgeReady;
-
+      setControlsEnabled(bridgeReady);
       connectSSE();
     } catch (_err) {
       bridgeConnected = false;
       bridgeReady = false;
       setStatus("error", "Мост не запущен");
       offlineBanner.classList.remove("hidden");
-      pickFilesBtn.disabled = true;
-      addMoreBtn.disabled = true;
+      setControlsEnabled(false);
       scheduleReconnect();
     }
+  }
+
+  function setControlsEnabled(enabled) {
+    pickFilesBtn.disabled = !enabled;
+    addMoreBtn.disabled = !enabled;
+    downloadTabBtn.disabled = !enabled;
+    urlSubmitBtn.disabled = !enabled;
   }
 
   function setStatus(state, label, tooltip = "") {
@@ -223,6 +309,14 @@
 
         if (job.status === "completed" && (!old || old.status !== "completed")) {
           batchCompleted.push(job);
+        } else if (job.status === "downloaded" && (!old || old.status !== "downloaded")) {
+          if (chrome.runtime && chrome.runtime.sendMessage) {
+            chrome.runtime.sendMessage({
+              type: "NOTIFY_BATCH_DONE",
+              title: `Видео скачано: ${job.outputFileName || job.fileName}`,
+              message: `Сохранено в Downloads (${job.originalSizeText || ""}). Можно сразу сжать в SlimVid.`
+            }).catch(() => {});
+          }
         }
 
         checkBatchNotification();
@@ -268,8 +362,12 @@
   function checkBatchNotification() {
     const activeNow = countActiveJobs();
     if (prevActiveCount > 0 && activeNow === 0 && batchCompleted.length > 0) {
-      const done = batchCompleted.slice();
+      const done = batchCompleted.filter((j) => j.kind !== "intercept");
       batchCompleted = [];
+      if (done.length === 0) {
+        prevActiveCount = activeNow;
+        return;
+      }
 
       let origSum = 0;
       let compSum = 0;
@@ -296,6 +394,61 @@
       }
     }
     prevActiveCount = activeNow;
+  }
+
+  // MARK: - Web Download Trigger
+
+  async function triggerWebDownload(explicitUrl = "") {
+    if (!bridgeConnected || !bridgeReady) {
+      showBanner("Сначала убедитесь, что локальный SlimVidBridge запущен.", "err");
+      checkHealthAndConnect();
+      return;
+    }
+
+    if (explicitUrl) {
+      const trimmed = explicitUrl.trim();
+      if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+        showBanner("Введите корректную ссылку http:// или https://", "warn");
+        return;
+      }
+    }
+
+    downloadTabBtn.disabled = true;
+    urlSubmitBtn.disabled = true;
+
+    chrome.runtime.sendMessage(
+      {
+        type: "DOWNLOAD_ACTIVE_TAB",
+        url: explicitUrl ? explicitUrl.trim() : "",
+        autoCompress: autoCompressAfterDownload,
+        preset: selectedPreset
+      },
+      (res) => {
+        downloadTabBtn.disabled = !bridgeReady;
+        urlSubmitBtn.disabled = !bridgeReady;
+        if (!res || !res.ok) {
+          showBanner(res?.error || "Не удалось начать скачивание с вкладки.", "err");
+        } else if (explicitUrl) {
+          urlInput.value = "";
+        }
+      }
+    );
+  }
+
+  async function compressDownloadedJob(id) {
+    try {
+      const resp = await apiFetch(`/api/jobs/${encodeURIComponent(id)}/compress`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset: selectedPreset })
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        showBanner(err.error || "Не удалось запустить сжатие.", "err");
+      }
+    } catch (_e) {
+      showBanner("Не удалось связаться с SlimVidBridge.", "err");
+    }
   }
 
   // MARK: - Local Video Thumbnail Extraction
@@ -327,11 +480,8 @@
       video.onloadeddata = () => {
         try {
           const targetTime = isFinite(video.duration) && video.duration > 0.6 ? 0.4 : 0;
-          if (targetTime > 0) {
-            video.currentTime = targetTime;
-          } else {
-            captureFrame();
-          }
+          if (targetTime > 0) video.currentTime = targetTime;
+          else captureFrame();
         } catch (_e) {
           captureFrame();
         }
@@ -347,8 +497,8 @@
             return;
           }
           const canvas = document.createElement("canvas");
-          const w = 116;
-          const h = 80;
+          const w = 112;
+          const h = 78;
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext("2d");
@@ -366,7 +516,7 @@
     });
   }
 
-  // MARK: - Enqueue & Streaming Upload
+  // MARK: - Enqueue Local Files (Drag & Drop / Picker)
 
   function enqueueFiles(fileList) {
     if (!bridgeConnected || !bridgeReady) {
@@ -381,11 +531,8 @@
 
     for (const file of files) {
       const ext = (file.name.split(".").pop() || "").toLowerCase();
-      if (SUPPORTED_EXTS.has(ext)) {
-        valid.push(file);
-      } else {
-        skipped += 1;
-      }
+      if (SUPPORTED_EXTS.has(ext)) valid.push(file);
+      else skipped += 1;
     }
 
     if (valid.length === 0) {
@@ -399,9 +546,7 @@
       showBanner(`Добавлено видео: ${valid.length}. Пропущено неподдерживаемых: ${skipped}.`, "info");
     }
 
-    if (countActiveJobs() === 0) {
-      batchCompleted = [];
-    }
+    if (countActiveJobs() === 0) batchCompleted = [];
 
     const preset = selectedPreset;
     for (const file of valid) {
@@ -413,6 +558,7 @@
     const tempId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const placeholder = {
       id: tempId,
+      kind: "compress",
       fileName: file.name,
       preset,
       presetBadge: PRESETS[preset].badge,
@@ -430,9 +576,7 @@
     extractThumbnail(file).then((dataUrl) => {
       if (!dataUrl) return;
       thumbnails.set(tempId, dataUrl);
-      if (placeholder.serverId) {
-        thumbnails.set(placeholder.serverId, dataUrl);
-      }
+      if (placeholder.serverId) thumbnails.set(placeholder.serverId, dataUrl);
       render();
     });
 
@@ -462,9 +606,7 @@
             thumbnails.set(job.id, thumbnails.get(tempId));
             thumbnails.delete(tempId);
           }
-          if (!serverJobs.has(job.id)) {
-            serverJobs.set(job.id, job);
-          }
+          if (!serverJobs.has(job.id)) serverJobs.set(job.id, job);
         } catch (_e) {}
       } else {
         let msg = `Ошибка передачи (${xhr.status})`;
@@ -580,7 +722,7 @@
       ...Array.from(serverJobs.values()),
       ...Array.from(uploadingJobs.values())
     ];
-    all.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)); // newest on top
     return all;
   }
 
@@ -599,7 +741,7 @@
     queueState.classList.remove("hidden");
 
     const activeCount = jobs.filter((j) => isActiveStatus(j.status)).length;
-    const completedCount = jobs.filter((j) => j.status === "completed").length;
+    const completedCount = jobs.filter((j) => j.status === "completed" || j.status === "downloaded").length;
     const finishedCount = jobs.filter((j) => !isActiveStatus(j.status)).length;
 
     if (activeCount > 0) {
@@ -622,7 +764,8 @@
       }
     }
     if (savedBytes > 0) {
-      savedTotalEl.textContent = `Сэкономлено ${formatBytes(savedBytes)}`;
+      savedTotalEl.textContent = `−${formatBytes(savedBytes)}`;
+      savedTotalEl.title = `Всего сэкономлено ${formatBytes(savedBytes)}`;
       savedTotalEl.classList.remove("hidden");
     } else {
       savedTotalEl.classList.add("hidden");
@@ -639,7 +782,6 @@
     const card = document.createElement("article");
     card.className = "job-card" + (job.status === "failed" ? " failed" : "");
 
-    // Top row: thumb + info + optional remove
     const top = document.createElement("div");
     top.className = "job-top";
 
@@ -651,6 +793,8 @@
       img.src = thumbData;
       img.alt = "";
       thumb.appendChild(img);
+    } else if (job.kind === "download") {
+      thumb.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V15M12 15L8.8 11.8M12 15L15.2 11.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     } else {
       thumb.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M10 9.5L15 12L10 14.5V9.5Z" fill="currentColor"/></svg>`;
     }
@@ -658,6 +802,11 @@
       const check = document.createElement("span");
       check.className = "thumb-check";
       check.textContent = "✓";
+      thumb.appendChild(check);
+    } else if (job.status === "downloaded") {
+      const check = document.createElement("span");
+      check.className = "thumb-check dl";
+      check.textContent = "↓";
       thumb.appendChild(check);
     }
     top.appendChild(thumb);
@@ -671,12 +820,20 @@
     const nameEl = document.createElement("span");
     nameEl.className = "job-name";
     nameEl.textContent = job.fileName;
-    nameEl.title = job.outputPath || job.fileName;
+    nameEl.title = job.outputPath || job.sourceURL || job.fileName;
     nameRow.appendChild(nameEl);
 
     const badge = document.createElement("span");
-    badge.className = "preset-badge";
-    badge.textContent = job.presetBadge || PRESETS[job.preset]?.badge || "Баланс";
+    if (job.kind === "intercept") {
+      badge.className = "preset-badge web-tag";
+      badge.textContent = "На сайт";
+    } else if (job.status === "downloading" || job.status === "downloaded") {
+      badge.className = "preset-badge web-tag";
+      badge.textContent = "С сайта";
+    } else {
+      badge.className = "preset-badge";
+      badge.textContent = job.presetBadge || PRESETS[job.preset]?.badge || "Баланс";
+    }
     nameRow.appendChild(badge);
     info.appendChild(nameRow);
 
@@ -684,6 +841,12 @@
     metaEl.className = "job-meta";
     if (job.metadataSummary) {
       metaEl.textContent = job.metadataSummary;
+    } else if (job.sourceURL && job.status === "downloading") {
+      try {
+        metaEl.textContent = new URL(job.sourceURL).hostname;
+      } catch (_e) {
+        metaEl.textContent = job.sourceURL;
+      }
     } else if (job.originalSizeBytes) {
       metaEl.textContent = formatBytes(job.originalSizeBytes);
     } else {
@@ -704,12 +867,26 @@
 
     card.appendChild(top);
 
-    // Bottom status / actions row
+    // Status body
     if (job.status === "uploading") {
       const pct = Math.round((job.uploadFraction || 0) * 100);
       card.appendChild(buildProgressBlock(pct, `Передача в FFmpeg… ${pct}%`, false, () => cancelJob(job.id)));
     } else if (job.status === "queued") {
       card.appendChild(buildProgressBlock(0, "В очереди…", true, () => cancelJob(job.id)));
+    } else if (job.status === "downloading") {
+      const pct = Math.round((job.fraction || 0) * 100);
+      let label;
+      if (job.statusDetail) {
+        label = job.statusDetail;
+      } else if (pct > 0) {
+        const parts = [`<strong>Скачивание ${pct}%</strong>`];
+        if (job.downloadSpeedText) parts.push(job.downloadSpeedText);
+        if (job.etaText) parts.push(`ETA ${job.etaText}`);
+        label = parts.join(" · ");
+      } else {
+        label = "Поиск потока видео…";
+      }
+      card.appendChild(buildProgressBlock(pct, label, pct === 0 && !job.statusDetail, () => cancelJob(job.id), true));
     } else if (job.status === "probing") {
       card.appendChild(buildProgressBlock(0, "Чтение метаданных…", true, () => cancelJob(job.id)));
     } else if (job.status === "compressing") {
@@ -724,6 +901,51 @@
         label = parts.join(" · ");
       }
       card.appendChild(buildProgressBlock(pct, label, false, () => cancelJob(job.id), true));
+    } else if (job.status === "downloaded") {
+      const row = document.createElement("div");
+      row.className = "result-row";
+
+      const stats = document.createElement("div");
+      stats.className = "result-stats";
+
+      const sizeEl = document.createElement("span");
+      sizeEl.textContent = job.originalSizeText || formatBytes(job.originalSizeBytes || 0);
+      stats.appendChild(sizeEl);
+
+      const pill = document.createElement("span");
+      pill.className = "change-pill dl";
+      pill.textContent = "Скачано";
+      stats.appendChild(pill);
+      row.appendChild(stats);
+
+      const actions = document.createElement("div");
+      actions.className = "result-actions";
+
+      if (job.canCompress) {
+        const compBtn = document.createElement("button");
+        compBtn.className = "btn btn-accent-soft btn-sm";
+        compBtn.textContent = "Сжать";
+        compBtn.title = `Сжать скачанный файл пресетом «${PRESETS[selectedPreset].title}»`;
+        compBtn.addEventListener("click", () => compressDownloadedJob(job.id));
+        actions.appendChild(compBtn);
+      }
+
+      const isCopied = copiedJobIds.has(job.id);
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "btn btn-secondary btn-sm" + (isCopied ? " btn-copied" : "");
+      copyBtn.textContent = isCopied ? "✓ Скопировано" : "Копировать";
+      copyBtn.addEventListener("click", () => copyJobFile(job.id));
+      actions.appendChild(copyBtn);
+
+      const finderBtn = document.createElement("button");
+      finderBtn.className = "btn btn-secondary btn-sm";
+      finderBtn.textContent = "Finder";
+      finderBtn.title = "Показать скачанный файл в Finder";
+      finderBtn.addEventListener("click", () => revealJobFile(job.id));
+      actions.appendChild(finderBtn);
+
+      row.appendChild(actions);
+      card.appendChild(row);
     } else if (job.status === "completed") {
       const row = document.createElement("div");
       row.className = "result-row";
@@ -747,20 +969,27 @@
       const actions = document.createElement("div");
       actions.className = "result-actions";
 
-      const isCopied = copiedJobIds.has(job.id);
-      const copyBtn = document.createElement("button");
-      copyBtn.className = "btn btn-secondary btn-sm" + (isCopied ? " btn-copied" : "");
-      copyBtn.textContent = isCopied ? "✓ Скопировано" : "Копировать";
-      copyBtn.title = "Скопировать готовый MP4 в буфер обмена (⌘V в Telegram, Notion, Gmail)";
-      copyBtn.addEventListener("click", () => copyJobFile(job.id));
-      actions.appendChild(copyBtn);
+      if (job.kind === "intercept") {
+        const sent = document.createElement("span");
+        sent.className = "footer-meta";
+        sent.textContent = "Передано на сайт";
+        actions.appendChild(sent);
+      } else {
+        const isCopied = copiedJobIds.has(job.id);
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "btn btn-secondary btn-sm" + (isCopied ? " btn-copied" : "");
+        copyBtn.textContent = isCopied ? "✓ Скопировано" : "Копировать";
+        copyBtn.title = "Скопировать готовый MP4 в буфер обмена (⌘V)";
+        copyBtn.addEventListener("click", () => copyJobFile(job.id));
+        actions.appendChild(copyBtn);
 
-      const finderBtn = document.createElement("button");
-      finderBtn.className = "btn btn-secondary btn-sm";
-      finderBtn.textContent = "В Finder";
-      finderBtn.title = "Показать готовый файл в Finder";
-      finderBtn.addEventListener("click", () => revealJobFile(job.id));
-      actions.appendChild(finderBtn);
+        const finderBtn = document.createElement("button");
+        finderBtn.className = "btn btn-secondary btn-sm";
+        finderBtn.textContent = "В Finder";
+        finderBtn.title = "Показать готовый файл в Finder";
+        finderBtn.addEventListener("click", () => revealJobFile(job.id));
+        actions.appendChild(finderBtn);
+      }
 
       row.appendChild(actions);
       card.appendChild(row);
@@ -772,7 +1001,7 @@
     } else if (job.status === "failed") {
       const err = document.createElement("div");
       err.className = "error-text";
-      err.textContent = job.errorMessage || "Ошибка сжатия";
+      err.textContent = job.errorMessage || "Ошибка обработки";
       card.appendChild(err);
     }
 
@@ -796,11 +1025,8 @@
 
     const text = document.createElement("span");
     text.className = "progress-text";
-    if (isHTML) {
-      text.innerHTML = label;
-    } else {
-      text.textContent = label;
-    }
+    if (isHTML) text.innerHTML = label;
+    else text.textContent = label;
     row.appendChild(text);
 
     const cancelBtn = document.createElement("button");
@@ -817,6 +1043,42 @@
 
   segBtns.forEach((btn) => {
     btn.addEventListener("click", () => setPreset(btn.dataset.preset));
+  });
+
+  downloadTabBtn.addEventListener("click", () => triggerWebDownload(""));
+
+  urlForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    if (urlInput.value.trim()) {
+      triggerWebDownload(urlInput.value);
+    }
+  });
+
+  autoCompressDlCheck.addEventListener("change", () => {
+    autoCompressAfterDownload = autoCompressDlCheck.checked;
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ autoCompressAfterDownload });
+    }
+  });
+
+  autoInterceptToggle.addEventListener("change", () => {
+    autoCompressUploads = autoInterceptToggle.checked;
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ autoCompressUploads });
+    }
+  });
+
+  siteExcludeBtn.addEventListener("click", () => {
+    if (!activeTabHost) return;
+    if (excludedHosts.includes(activeTabHost)) {
+      excludedHosts = excludedHosts.filter((h) => h !== activeTabHost);
+    } else {
+      excludedHosts = [...excludedHosts, activeTabHost];
+    }
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ excludedHosts });
+    }
+    updateSiteExcludePill();
   });
 
   openTabBtn.addEventListener("click", () => {
@@ -856,9 +1118,7 @@
   window.addEventListener("dragleave", (ev) => {
     if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types || []).includes("Files")) return;
     dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) {
-      dropOverlay.classList.add("hidden");
-    }
+    if (dragDepth === 0) dropOverlay.classList.add("hidden");
   });
 
   window.addEventListener("drop", (ev) => {
@@ -870,7 +1130,7 @@
     }
   });
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts inside Side Panel
   window.addEventListener("keydown", (ev) => {
     if (!(ev.metaKey || ev.ctrlKey)) return;
     if (ev.key === "1") {
@@ -892,5 +1152,6 @@
   });
 
   // Start
+  refreshActiveTabHost();
   checkHealthAndConnect();
 })();

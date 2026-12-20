@@ -4,14 +4,18 @@ import SlimVidCore
 
 struct BridgeJobDTO: Codable, Sendable {
     let id: String
+    let kind: String // compress | download | intercept
     let fileName: String
+    let sourceURL: String?
     let preset: String
     let presetBadge: String
-    let status: String // queued | probing | compressing | completed | cancelled | failed
+    let status: String // queued | downloading | downloaded | probing | compressing | completed | cancelled | failed
+    let statusDetail: String?
     let metadataSummary: String?
     let fraction: Double
     let etaText: String?
     let speed: Double?
+    let downloadSpeedText: String?
     let isFinalizing: Bool
     let originalSizeBytes: Int64?
     let compressedSizeBytes: Int64?
@@ -21,6 +25,7 @@ struct BridgeJobDTO: Codable, Sendable {
     let changeBadge: String?
     let outputFileName: String?
     let outputPath: String?
+    let canCompress: Bool
     let errorMessage: String?
     let createdAt: Double
 }
@@ -31,9 +36,24 @@ struct BridgeHealthDTO: Codable, Sendable {
     let ffmpegReady: Bool
     let ffmpegVersion: String?
     let ffmpegPath: String?
+    let ytDlpReady: Bool
+    let ytDlpVersion: String?
     let outputDirectory: String
     let activeJobs: Int
     let error: String?
+}
+
+struct DownloadRequestDTO: Decodable, Sendable {
+    let url: String
+    let referer: String?
+    let pageTitle: String?
+    let directVideoUrls: [String]?
+    let autoCompress: Bool?
+    let preset: String?
+}
+
+struct CompressDownloadedRequestDTO: Decodable, Sendable {
+    let preset: String?
 }
 
 final class SSEHub: @unchecked Sendable {
@@ -128,48 +148,138 @@ final class SSEHub: @unchecked Sendable {
     }
 }
 
+final class ChunkedUploadSession: @unchecked Sendable {
+    let id: UUID
+    let fileName: String
+    let preset: CompressionPreset
+    let kind: String
+    let saveToDownloads: Bool
+    let tempURL: URL
+    let handle: FileHandle
+    var bytesWritten: Int64 = 0
+
+    init(
+        id: UUID,
+        fileName: String,
+        preset: CompressionPreset,
+        kind: String,
+        saveToDownloads: Bool,
+        tempURL: URL,
+        handle: FileHandle
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.preset = preset
+        self.kind = kind
+        self.saveToDownloads = saveToDownloads
+        self.tempURL = tempURL
+        self.handle = handle
+    }
+}
+
 private final class BridgeJobRecord: @unchecked Sendable {
     let id: UUID
-    let originalFileName: String
-    let uploadTempURL: URL
-    let preset: CompressionPreset
+    let kind: String // compress | download | intercept
+    var originalFileName: String
+    let sourceURL: String?
+    let referer: String?
+    let pageTitle: String?
+    let directVideoURLs: [String]
+    let autoCompressAfterDownload: Bool
+    let saveToDownloads: Bool
+    let uploadTempURL: URL?
+    var downloadedFileURL: URL?
+    var preset: CompressionPreset
     let createdAt: Double
 
     var status: String = "queued"
+    var statusDetail: String?
     var metadata: VideoMetadata?
     var progress: ProgressUpdate?
+    var downloadFraction: Double = 0
+    var downloadEtaText: String?
+    var downloadSpeedText: String?
+    var downloadedSizeBytes: Int64?
     var result: CompressionResult?
     var errorMessage: String?
     var task: Task<Void, Never>?
 
-    init(id: UUID, originalFileName: String, uploadTempURL: URL, preset: CompressionPreset) {
+    init(
+        id: UUID,
+        kind: String,
+        originalFileName: String,
+        uploadTempURL: URL?,
+        preset: CompressionPreset,
+        saveToDownloads: Bool = true,
+        sourceURL: String? = nil,
+        referer: String? = nil,
+        pageTitle: String? = nil,
+        directVideoURLs: [String] = [],
+        autoCompressAfterDownload: Bool = false
+    ) {
         self.id = id
+        self.kind = kind
         self.originalFileName = originalFileName
         self.uploadTempURL = uploadTempURL
         self.preset = preset
+        self.saveToDownloads = saveToDownloads
+        self.sourceURL = sourceURL
+        self.referer = referer
+        self.pageTitle = pageTitle
+        self.directVideoURLs = directVideoURLs
+        self.autoCompressAfterDownload = autoCompressAfterDownload
         self.createdAt = Date().timeIntervalSince1970
     }
 
+    var activeFileURL: URL? {
+        result?.outputURL ?? downloadedFileURL
+    }
+
     func toDTO() -> BridgeJobDTO {
-        BridgeJobDTO(
+        let effectiveFraction: Double = {
+            switch status {
+            case "completed", "downloaded": return 1.0
+            case "downloading": return downloadFraction
+            case "compressing": return progress?.fraction ?? 0.0
+            default: return 0.0
+            }
+        }()
+
+        let effectiveEta: String? = {
+            if status == "downloading" { return downloadEtaText }
+            if status == "compressing" { return progress?.etaSeconds.map { SlimVidFormatters.eta($0) } }
+            return nil
+        }()
+
+        let origSize = result?.originalSizeBytes ?? downloadedSizeBytes ?? metadata?.fileSizeBytes
+        let outputURL = activeFileURL
+        let canCompressNow = (status == "downloaded")
+            && (downloadedFileURL.map { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) } ?? false)
+
+        return BridgeJobDTO(
             id: id.uuidString,
+            kind: kind,
             fileName: originalFileName,
+            sourceURL: sourceURL,
             preset: preset.rawValue,
             presetBadge: preset.shortBadge,
             status: status,
+            statusDetail: statusDetail,
             metadataSummary: metadata?.summaryLine,
-            fraction: status == "completed" ? 1.0 : (progress?.fraction ?? 0.0),
-            etaText: progress?.etaSeconds.map { SlimVidFormatters.eta($0) },
-            speed: progress?.speed,
-            isFinalizing: progress?.isFinalizing ?? false,
-            originalSizeBytes: result?.originalSizeBytes ?? metadata?.fileSizeBytes,
+            fraction: effectiveFraction,
+            etaText: effectiveEta,
+            speed: status == "compressing" ? progress?.speed : nil,
+            downloadSpeedText: status == "downloading" ? downloadSpeedText : nil,
+            isFinalizing: status == "compressing" ? (progress?.isFinalizing ?? false) : false,
+            originalSizeBytes: origSize,
             compressedSizeBytes: result?.compressedSizeBytes,
-            originalSizeText: (result?.originalSizeBytes ?? metadata?.fileSizeBytes).map { SlimVidFormatters.fileSize($0) },
+            originalSizeText: origSize.map { SlimVidFormatters.fileSize($0) },
             compressedSizeText: result.map { SlimVidFormatters.fileSize($0.compressedSizeBytes) },
             reductionPercentage: result?.reductionPercentage,
             changeBadge: result?.formattedChangeBadge,
-            outputFileName: result?.outputURL.lastPathComponent,
-            outputPath: result?.outputURL.path(percentEncoded: false),
+            outputFileName: outputURL?.lastPathComponent,
+            outputPath: outputURL?.path(percentEncoded: false),
+            canCompress: canCompressNow,
             errorMessage: errorMessage,
             createdAt: createdAt
         )
@@ -179,17 +289,23 @@ private final class BridgeJobRecord: @unchecked Sendable {
 final class BridgeState: @unchecked Sendable {
     let outputDirectory: URL
     let uploadsDirectory: URL
+    let downloadsStagingDirectory: URL
+    let interceptDirectory: URL
     let sseHub = SSEHub()
 
     private let lock = NSLock()
     private let runner = CompressionRunner()
+    private let downloader = WebDownloader()
     private let maxConcurrentJobs = 2
 
     private var binaries: FFmpegBinaries?
     private var ffmpegVersion: String?
     private var binaryError: String?
+    private var ytDlpReady: Bool = false
+    private var ytDlpVersion: String?
     private var jobs: [BridgeJobRecord] = []
     private var runningIDs: Set<UUID> = []
+    private var uploadSessions: [UUID: ChunkedUploadSession] = [:]
 
     init() {
         let fm = FileManager.default
@@ -199,11 +315,15 @@ final class BridgeState: @unchecked Sendable {
 
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
-        self.uploadsDirectory = caches.appendingPathComponent("SlimVidBridge/uploads", isDirectory: true)
+        let rootCache = caches.appendingPathComponent("SlimVidBridge", isDirectory: true)
+        self.uploadsDirectory = rootCache.appendingPathComponent("uploads", isDirectory: true)
+        self.downloadsStagingDirectory = rootCache.appendingPathComponent("downloads", isDirectory: true)
+        self.interceptDirectory = rootCache.appendingPathComponent("intercept", isDirectory: true)
 
-        // Clean up any leftover temp uploads from previous crashed runs.
-        try? fm.removeItem(at: uploadsDirectory)
+        try? fm.removeItem(at: rootCache)
         try? fm.createDirectory(at: uploadsDirectory, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: downloadsStagingDirectory, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: interceptDirectory, withIntermediateDirectories: true)
 
         refreshBinaries()
     }
@@ -217,9 +337,7 @@ final class BridgeState: @unchecked Sendable {
             }
             Task {
                 let version = await FFmpegLocator.readVersionSummary(for: found)
-                self.lock.withLock {
-                    self.ffmpegVersion = version
-                }
+                self.lock.withLock { self.ffmpegVersion = version }
             }
         } catch {
             lock.withLock {
@@ -228,17 +346,32 @@ final class BridgeState: @unchecked Sendable {
                 self.binaryError = error.localizedDescription
             }
         }
+
+        if let ytURL = WebDownloader.locateYtDlp() {
+            lock.withLock { self.ytDlpReady = true }
+            Task {
+                let v = await WebDownloader.readYtDlpVersion(at: ytURL)
+                self.lock.withLock { self.ytDlpVersion = v }
+            }
+        } else {
+            lock.withLock {
+                self.ytDlpReady = false
+                self.ytDlpVersion = nil
+            }
+        }
     }
 
     func healthDTO() -> BridgeHealthDTO {
         lock.withLock {
-            let activeCount = jobs.filter { ["queued", "probing", "compressing"].contains($0.status) }.count
+            let activeCount = jobs.filter { Self.isActiveStatus($0.status) }.count
             return BridgeHealthDTO(
                 ok: true,
-                version: "1.0.0",
+                version: "1.1.0",
                 ffmpegReady: binaries != nil,
                 ffmpegVersion: ffmpegVersion,
                 ffmpegPath: binaries?.ffmpegURL.path(percentEncoded: false),
+                ytDlpReady: ytDlpReady,
+                ytDlpVersion: ytDlpVersion,
                 outputDirectory: outputDirectory.path(percentEncoded: false),
                 activeJobs: activeCount,
                 error: binaryError
@@ -247,23 +380,97 @@ final class BridgeState: @unchecked Sendable {
     }
 
     func allJobDTOs() -> [BridgeJobDTO] {
-        lock.withLock {
-            jobs.map { $0.toDTO() }
-        }
+        lock.withLock { jobs.map { $0.toDTO() } }
+    }
+
+    func jobDTO(idString: String) -> BridgeJobDTO? {
+        guard let uuid = UUID(uuidString: idString) else { return nil }
+        return lock.withLock { jobs.first(where: { $0.id == uuid })?.toDTO() }
     }
 
     func snapshotJSON() -> String {
         encodeJSON(allJobDTOs())
     }
 
+    // MARK: - Chunked Upload Sessions (for CSP-proof Variant A website upload interception)
+
+    func startChunkedUpload(
+        fileName: String,
+        preset: CompressionPreset,
+        kind: String,
+        saveToDownloads: Bool
+    ) throws -> UUID {
+        let uploadID = UUID()
+        try FileManager.default.createDirectory(at: uploadsDirectory, withIntermediateDirectories: true)
+        let tempURL = uploadsDirectory.appendingPathComponent("\(uploadID.uuidString)_\(fileName)")
+        guard FileManager.default.createFile(atPath: tempURL.path(percentEncoded: false), contents: nil),
+              let handle = try? FileHandle(forWritingTo: tempURL) else {
+            throw NSError(domain: "SlimVidUpload", code: 1, userInfo: [NSLocalizedDescriptionKey: "Не удалось создать временный файл загрузки"])
+        }
+        let session = ChunkedUploadSession(
+            id: uploadID,
+            fileName: fileName,
+            preset: preset,
+            kind: kind,
+            saveToDownloads: saveToDownloads,
+            tempURL: tempURL,
+            handle: handle
+        )
+        lock.withLock {
+            uploadSessions[uploadID] = session
+        }
+        return uploadID
+    }
+
+    func appendChunk(uploadID: UUID, data: Data) throws {
+        let session: ChunkedUploadSession? = lock.withLock { uploadSessions[uploadID] }
+        guard let session else {
+            throw NSError(domain: "SlimVidUpload", code: 404, userInfo: [NSLocalizedDescriptionKey: "Сессия загрузки не найдена"])
+        }
+        try session.handle.write(contentsOf: data)
+        lock.withLock {
+            session.bytesWritten += Int64(data.count)
+        }
+    }
+
+    func finishChunkedUpload(uploadID: UUID) throws -> BridgeJobDTO {
+        let session: ChunkedUploadSession? = lock.withLock { uploadSessions.removeValue(forKey: uploadID) }
+        guard let session else {
+            throw NSError(domain: "SlimVidUpload", code: 404, userInfo: [NSLocalizedDescriptionKey: "Сессия загрузки не найдена"])
+        }
+        try? session.handle.close()
+        guard session.bytesWritten > 0 else {
+            try? FileManager.default.removeItem(at: session.tempURL)
+            throw NSError(domain: "SlimVidUpload", code: 400, userInfo: [NSLocalizedDescriptionKey: "Получен пустой видеофайл"])
+        }
+        return try enqueueUploadedFile(
+            jobID: uploadID,
+            originalFileName: session.fileName,
+            uploadTempURL: session.tempURL,
+            preset: session.preset,
+            kind: session.kind,
+            saveToDownloads: session.saveToDownloads
+        )
+    }
+
+    func abortChunkedUpload(uploadID: UUID) {
+        let session: ChunkedUploadSession? = lock.withLock { uploadSessions.removeValue(forKey: uploadID) }
+        guard let session else { return }
+        try? session.handle.close()
+        try? FileManager.default.removeItem(at: session.tempURL)
+    }
+
+    // MARK: - Enqueue Compression & Web Download
+
     func enqueueUploadedFile(
         jobID: UUID,
         originalFileName: String,
         uploadTempURL: URL,
-        preset: CompressionPreset
+        preset: CompressionPreset,
+        kind: String = "compress",
+        saveToDownloads: Bool = true
     ) throws -> BridgeJobDTO {
-        let currentBinaries: FFmpegBinaries? = lock.withLock { binaries }
-        if currentBinaries == nil {
+        if lock.withLock({ binaries == nil }) {
             refreshBinaries()
         }
         guard lock.withLock({ binaries != nil }) else {
@@ -273,9 +480,11 @@ final class BridgeState: @unchecked Sendable {
 
         let record = BridgeJobRecord(
             id: jobID,
+            kind: kind,
             originalFileName: originalFileName,
             uploadTempURL: uploadTempURL,
-            preset: preset
+            preset: preset,
+            saveToDownloads: saveToDownloads
         )
         let dto = lock.withLock { () -> BridgeJobDTO in
             jobs.append(record)
@@ -287,15 +496,102 @@ final class BridgeState: @unchecked Sendable {
         return dto
     }
 
+    func enqueueWebDownload(request: DownloadRequestDTO) throws -> BridgeJobDTO {
+        guard WebDownloader.isHTTPURL(request.url) else {
+            throw NSError(domain: "SlimVidDownload", code: 400, userInfo: [NSLocalizedDescriptionKey: "Поддерживаются только ссылки http:// и https://"])
+        }
+        if lock.withLock({ binaries == nil }) {
+            refreshBinaries()
+        }
+        guard lock.withLock({ binaries != nil }) else {
+            throw SlimVidError.binariesNotFound(searchedPaths: FFmpegLocator.defaultCandidateDirectories)
+        }
+
+        let preset = CompressionPreset(rawValue: request.preset ?? "") ?? .balanced
+        let displayTitle = WebDownloader.sanitizeTitle(request.pageTitle ?? URL(string: request.url)?.host ?? "Видео с сайта")
+        let jobID = UUID()
+
+        let record = BridgeJobRecord(
+            id: jobID,
+            kind: "download",
+            originalFileName: displayTitle,
+            uploadTempURL: nil,
+            preset: preset,
+            saveToDownloads: true,
+            sourceURL: request.url,
+            referer: request.referer,
+            pageTitle: request.pageTitle,
+            directVideoURLs: request.directVideoUrls ?? [],
+            autoCompressAfterDownload: request.autoCompress ?? false
+        )
+
+        let dto = lock.withLock { () -> BridgeJobDTO in
+            jobs.append(record)
+            return record.toDTO()
+        }
+
+        broadcastJob(dto)
+        scheduleNextJobs()
+        return dto
+    }
+
+    /// Triggers compression directly from disk on an already-downloaded job (zero re-upload!).
+    func compressDownloadedJob(idString: String, preset: CompressionPreset) throws -> BridgeJobDTO {
+        guard let uuid = UUID(uuidString: idString) else {
+            throw NSError(domain: "SlimVidCompress", code: 404, userInfo: [NSLocalizedDescriptionKey: "Задача не найдена"])
+        }
+        if lock.withLock({ binaries == nil }) {
+            refreshBinaries()
+        }
+        guard let binaries = lock.withLock({ self.binaries }) else {
+            throw SlimVidError.binariesNotFound(searchedPaths: FFmpegLocator.defaultCandidateDirectories)
+        }
+
+        let (record, inputURL): (BridgeJobRecord, URL) = try lock.withLock {
+            guard let rec = jobs.first(where: { $0.id == uuid }) else {
+                throw NSError(domain: "SlimVidCompress", code: 404, userInfo: [NSLocalizedDescriptionKey: "Задача не найдена"])
+            }
+            guard let fileURL = rec.downloadedFileURL,
+                  FileManager.default.fileExists(atPath: fileURL.path(percentEncoded: false)) else {
+                throw NSError(domain: "SlimVidCompress", code: 404, userInfo: [NSLocalizedDescriptionKey: "Скачанный файл не найден на диске"])
+            }
+            guard rec.status == "downloaded" || rec.status == "failed" || rec.status == "cancelled" else {
+                throw NSError(domain: "SlimVidCompress", code: 409, userInfo: [NSLocalizedDescriptionKey: "Файл уже обрабатывается или сжат"])
+            }
+            rec.preset = preset
+            rec.errorMessage = nil
+            rec.status = "probing"
+            rec.statusDetail = nil
+            runningIDs.insert(rec.id)
+            return (rec, fileURL)
+        }
+
+        let dto = lock.withLock { record.toDTO() }
+        broadcastJob(dto)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runCompressionStage(
+                record: record,
+                inputURL: inputURL,
+                deleteInputAfter: false,
+                binaries: binaries
+            )
+        }
+        lock.withLock { record.task = task }
+        return dto
+    }
+
     func cancelJob(idString: String) -> BridgeJobDTO? {
         guard let uuid = UUID(uuidString: idString) else { return nil }
 
         let (dto, taskToCancel, tempToRemove): (BridgeJobDTO?, Task<Void, Never>?, URL?) = lock.withLock {
             guard let record = jobs.first(where: { $0.id == uuid }) else { return (nil, nil, nil) }
-            guard ["queued", "probing", "compressing"].contains(record.status) else {
+            guard Self.isActiveStatus(record.status) else {
                 return (record.toDTO(), nil, nil)
             }
             record.status = "cancelled"
+            record.statusDetail = nil
             let t = record.task
             record.task = nil
             runningIDs.remove(uuid)
@@ -303,10 +599,14 @@ final class BridgeState: @unchecked Sendable {
         }
 
         runner.cancel(jobID: uuid)
+        downloader.cancel(jobID: uuid)
         taskToCancel?.cancel()
         if let tempToRemove {
             try? FileManager.default.removeItem(at: tempToRemove)
         }
+        let dlStage = downloadsStagingDirectory.appendingPathComponent(uuid.uuidString, isDirectory: true)
+        try? FileManager.default.removeItem(at: dlStage)
+
         if let dto {
             broadcastJob(dto)
         }
@@ -317,10 +617,14 @@ final class BridgeState: @unchecked Sendable {
     func removeJob(idString: String) -> Bool {
         guard let uuid = UUID(uuidString: idString) else { return false }
         _ = cancelJob(idString: idString)
-        let removed: Bool = lock.withLock {
-            let before = jobs.count
-            jobs.removeAll { $0.id == uuid }
-            return jobs.count != before
+        let (removed, interceptFile): (Bool, URL?) = lock.withLock {
+            guard let idx = jobs.firstIndex(where: { $0.id == uuid }) else { return (false, nil) }
+            let rec = jobs.remove(at: idx)
+            let fileToClean = rec.kind == "intercept" ? rec.result?.outputURL : nil
+            return (true, fileToClean)
+        }
+        if let interceptFile {
+            try? FileManager.default.removeItem(at: interceptFile)
         }
         if removed {
             sseHub.broadcast(event: "job_removed", jsonData: #"{"id":"\#(uuid.uuidString)"}"#)
@@ -329,8 +633,19 @@ final class BridgeState: @unchecked Sendable {
     }
 
     func clearFinishedJobs() {
-        lock.withLock {
-            jobs.removeAll { !["queued", "probing", "compressing"].contains($0.status) }
+        let interceptFilesToClean: [URL] = lock.withLock {
+            var toClean: [URL] = []
+            jobs.removeAll { rec in
+                let finished = !Self.isActiveStatus(rec.status)
+                if finished && rec.kind == "intercept", let url = rec.result?.outputURL {
+                    toClean.append(url)
+                }
+                return finished
+            }
+            return toClean
+        }
+        for url in interceptFilesToClean {
+            try? FileManager.default.removeItem(at: url)
         }
         sseHub.broadcast(event: "snapshot", jsonData: snapshotJSON())
     }
@@ -338,25 +653,31 @@ final class BridgeState: @unchecked Sendable {
     func outputURL(forJobID idString: String) -> URL? {
         guard let uuid = UUID(uuidString: idString) else { return nil }
         return lock.withLock {
-            jobs.first(where: { $0.id == uuid })?.result?.outputURL
+            jobs.first(where: { $0.id == uuid })?.activeFileURL
         }
     }
 
     func shutdown() {
         let tasks: [Task<Void, Never>] = lock.withLock {
             let list = jobs.compactMap(\.task)
-            for job in jobs {
-                job.task = nil
+            for job in jobs { job.task = nil }
+            for session in uploadSessions.values {
+                try? session.handle.close()
+                try? FileManager.default.removeItem(at: session.tempURL)
             }
+            uploadSessions.removeAll()
             return list
         }
         for t in tasks { t.cancel() }
+        downloader.cancelAll()
         runner.cancelAll(waitBriefly: true)
         sseHub.closeAll()
         try? FileManager.default.removeItem(at: uploadsDirectory)
+        try? FileManager.default.removeItem(at: downloadsStagingDirectory)
+        try? FileManager.default.removeItem(at: interceptDirectory)
     }
 
-    // MARK: - Scheduling
+    // MARK: - Scheduling & Workers
 
     private func scheduleNextJobs() {
         while true {
@@ -364,97 +685,224 @@ final class BridgeState: @unchecked Sendable {
                 guard let binaries, runningIDs.count < maxConcurrentJobs else { return nil }
                 guard let candidate = jobs.first(where: { $0.status == "queued" }) else { return nil }
                 runningIDs.insert(candidate.id)
-                candidate.status = "probing"
+                candidate.status = (candidate.kind == "download") ? "downloading" : "probing"
                 return (candidate, binaries)
             }
             guard let (record, binaries) = next else { break }
             broadcastJob(lock.withLock { record.toDTO() })
-            start(record: record, binaries: binaries)
+
+            if record.kind == "download" {
+                startDownloadJob(record: record, binaries: binaries)
+            } else if let uploadURL = record.uploadTempURL {
+                let task = Task { [weak self] in
+                    guard let self else { return }
+                    await self.runCompressionStage(
+                        record: record,
+                        inputURL: uploadURL,
+                        deleteInputAfter: true,
+                        binaries: binaries
+                    )
+                }
+                lock.withLock { record.task = task }
+            }
         }
     }
 
-    private func start(record: BridgeJobRecord, binaries: FFmpegBinaries) {
+    private func startDownloadJob(record: BridgeJobRecord, binaries: FFmpegBinaries) {
         let jobID = record.id
-        let uploadURL = record.uploadTempURL
-        let originalFileName = record.originalFileName
-        let stem = (originalFileName as NSString).deletingPathExtension
-        let outputStem = stem.isEmpty ? "video" : stem
-        let preset = record.preset
-        let outDir = self.outputDirectory
+        let pageURL = record.sourceURL ?? ""
+        let referer = record.referer
+        let pageTitle = record.pageTitle
+        let directURLs = record.directVideoURLs
+        let autoCompress = record.autoCompressAfterDownload
+        let stagingDir = downloadsStagingDirectory.appendingPathComponent(jobID.uuidString, isDirectory: true)
 
         let task = Task { [weak self] in
             guard let self else { return }
-            defer {
-                // Always clean up temporary uploaded copy after compression finishes or fails.
-                try? FileManager.default.removeItem(at: uploadURL)
-            }
-
             do {
-                let metadata = try await FFprobeService.probe(url: uploadURL, ffprobeURL: binaries.ffprobeURL)
-                let stillActive: Bool = self.lock.withLock {
-                    guard record.status == "probing" else { return false }
-                    record.metadata = metadata
-                    record.status = "compressing"
-                    record.progress = ProgressUpdate(fraction: 0, outTimeSeconds: 0, speed: nil, etaSeconds: nil)
-                    return true
-                }
-                guard stillActive && !Task.isCancelled else {
-                    self.completeJob(jobID: jobID)
-                    return
-                }
-                self.broadcastJob(self.lock.withLock { record.toDTO() })
-
-                let result = try await self.runner.compress(
+                let dlOutput = try await self.downloader.download(
                     jobID: jobID,
-                    inputURL: uploadURL,
-                    metadata: metadata,
-                    preset: preset,
-                    binaries: binaries,
-                    moveOriginalToTrash: false,
-                    outputDirectory: outDir,
-                    outputStem: outputStem
-                ) { [weak self] update in
+                    pageURL: pageURL,
+                    referer: referer,
+                    pageTitle: pageTitle,
+                    directVideoURLs: directURLs,
+                    stagingDirectory: stagingDir,
+                    binaries: binaries
+                ) { [weak self] prog in
                     guard let self else { return }
                     let dto: BridgeJobDTO? = self.lock.withLock {
-                        guard record.status == "compressing" else { return nil }
-                        record.progress = update
+                        guard record.status == "downloading" else { return nil }
+                        record.downloadFraction = prog.fraction
+                        record.downloadEtaText = prog.etaText
+                        record.downloadSpeedText = prog.speedText
+                        record.statusDetail = prog.statusDetail
                         return record.toDTO()
                     }
-                    if let dto {
-                        self.broadcastJob(dto)
-                    }
+                    if let dto { self.broadcastJob(dto) }
                 }
 
-                let doneDTO: BridgeJobDTO? = self.lock.withLock {
-                    guard record.status == "compressing" else { return nil }
-                    record.result = result
-                    record.status = "completed"
-                    record.task = nil
-                    self.runningIDs.remove(jobID)
-                    return record.toDTO()
+                if Task.isCancelled || self.lock.withLock({ record.status == "cancelled" }) {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                    self.finishWithState(jobID: jobID, record: record, status: "cancelled", error: nil)
+                    return
                 }
-                if let doneDTO {
-                    self.broadcastJob(doneDTO)
+
+                if autoCompress {
+                    // Compress straight from staging into ~/Downloads/<stem>_compressed.mp4 and delete staging file afterwards.
+                    let dto: BridgeJobDTO = self.lock.withLock {
+                        record.originalFileName = dlOutput.fileName
+                        record.downloadedSizeBytes = dlOutput.fileSizeBytes
+                        record.status = "probing"
+                        record.statusDetail = nil
+                        return record.toDTO()
+                    }
+                    self.broadcastJob(dto)
+
+                    await self.runCompressionStage(
+                        record: record,
+                        inputURL: dlOutput.fileURL,
+                        deleteInputAfter: true,
+                        cleanupDirectory: stagingDir,
+                        binaries: binaries
+                    )
+                } else {
+                    // Move downloaded file safely into ~/Downloads without overwriting any existing file.
+                    let finalURL = try self.moveDownloadedFileSafely(from: dlOutput.fileURL, toDirectory: self.outputDirectory)
+                    try? FileManager.default.removeItem(at: stagingDir)
+
+                    let probedMeta = try? await FFprobeService.probe(url: finalURL, ffprobeURL: binaries.ffprobeURL)
+                    let dto: BridgeJobDTO = self.lock.withLock {
+                        record.originalFileName = finalURL.lastPathComponent
+                        record.downloadedFileURL = finalURL
+                        record.downloadedSizeBytes = dlOutput.fileSizeBytes
+                        record.metadata = probedMeta
+                        record.status = "downloaded"
+                        record.statusDetail = nil
+                        record.task = nil
+                        self.runningIDs.remove(jobID)
+                        return record.toDTO()
+                    }
+                    self.broadcastJob(dto)
+                    self.scheduleNextJobs()
                 }
-                self.scheduleNextJobs()
             } catch SlimVidError.cancelled {
+                try? FileManager.default.removeItem(at: stagingDir)
                 self.finishWithState(jobID: jobID, record: record, status: "cancelled", error: nil)
             } catch is CancellationError {
+                try? FileManager.default.removeItem(at: stagingDir)
                 self.finishWithState(jobID: jobID, record: record, status: "cancelled", error: nil)
             } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
                 self.finishWithState(jobID: jobID, record: record, status: "failed", error: error.localizedDescription)
             }
         }
 
-        lock.withLock {
-            record.task = task
+        lock.withLock { record.task = task }
+    }
+
+    private func runCompressionStage(
+        record: BridgeJobRecord,
+        inputURL: URL,
+        deleteInputAfter: Bool,
+        cleanupDirectory: URL? = nil,
+        binaries: FFmpegBinaries
+    ) async {
+        let jobID = record.id
+        let originalFileName = lock.withLock { record.originalFileName }
+        let preset = lock.withLock { record.preset }
+        let saveToDownloads = lock.withLock { record.saveToDownloads }
+        let targetDir = saveToDownloads ? self.outputDirectory : self.interceptDirectory
+        let stem = (originalFileName as NSString).deletingPathExtension
+        let outputStem = stem.isEmpty ? "video" : stem
+
+        defer {
+            if deleteInputAfter {
+                try? FileManager.default.removeItem(at: inputURL)
+            }
+            if let cleanupDirectory {
+                try? FileManager.default.removeItem(at: cleanupDirectory)
+            }
+        }
+
+        do {
+            let metadata = try await FFprobeService.probe(url: inputURL, ffprobeURL: binaries.ffprobeURL)
+            let stillActive: Bool = lock.withLock {
+                guard record.status == "probing" else { return false }
+                record.metadata = metadata
+                record.status = "compressing"
+                record.statusDetail = nil
+                record.progress = ProgressUpdate(fraction: 0, outTimeSeconds: 0, speed: nil, etaSeconds: nil)
+                return true
+            }
+            guard stillActive && !Task.isCancelled else {
+                completeJob(jobID: jobID)
+                return
+            }
+            broadcastJob(lock.withLock { record.toDTO() })
+
+            let result = try await runner.compress(
+                jobID: jobID,
+                inputURL: inputURL,
+                metadata: metadata,
+                preset: preset,
+                binaries: binaries,
+                moveOriginalToTrash: false,
+                outputDirectory: targetDir,
+                outputStem: outputStem
+            ) { [weak self] update in
+                guard let self else { return }
+                let dto: BridgeJobDTO? = self.lock.withLock {
+                    guard record.status == "compressing" else { return nil }
+                    record.progress = update
+                    return record.toDTO()
+                }
+                if let dto {
+                    self.broadcastJob(dto)
+                }
+            }
+
+            let doneDTO: BridgeJobDTO? = lock.withLock {
+                guard record.status == "compressing" else { return nil }
+                record.result = result
+                record.status = "completed"
+                record.task = nil
+                runningIDs.remove(jobID)
+                return record.toDTO()
+            }
+            if let doneDTO {
+                broadcastJob(doneDTO)
+            }
+            scheduleNextJobs()
+        } catch SlimVidError.cancelled {
+            finishWithState(jobID: jobID, record: record, status: "cancelled", error: nil)
+        } catch is CancellationError {
+            finishWithState(jobID: jobID, record: record, status: "cancelled", error: nil)
+        } catch {
+            finishWithState(jobID: jobID, record: record, status: "failed", error: error.localizedDescription)
+        }
+    }
+
+    private func moveDownloadedFileSafely(from sourceURL: URL, toDirectory directory: URL) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let ext = sourceURL.pathExtension.isEmpty ? "mp4" : sourceURL.pathExtension
+        let stem = WebDownloader.sanitizeTitle(sourceURL.deletingPathExtension().lastPathComponent)
+
+        var attempt = 1
+        while true {
+            let name = attempt == 1 ? "\(stem).\(ext)" : "\(stem)_\(attempt).\(ext)"
+            let dest = directory.appendingPathComponent(name, isDirectory: false)
+            if !fm.fileExists(atPath: dest.path(percentEncoded: false)) {
+                try fm.moveItem(at: sourceURL, to: dest)
+                return dest
+            }
+            attempt += 1
         }
     }
 
     private func completeJob(jobID: UUID) {
-        lock.withLock {
-            _ = runningIDs.remove(jobID)
-        }
+        lock.withLock { _ = runningIDs.remove(jobID) }
         scheduleNextJobs()
     }
 
@@ -464,6 +912,7 @@ final class BridgeState: @unchecked Sendable {
                 record.status = status
                 record.errorMessage = error
             }
+            record.statusDetail = nil
             record.task = nil
             runningIDs.remove(jobID)
             return record.toDTO()
@@ -483,5 +932,9 @@ final class BridgeState: @unchecked Sendable {
             return "{}"
         }
         return str
+    }
+
+    private static func isActiveStatus(_ status: String) -> Bool {
+        status == "queued" || status == "downloading" || status == "probing" || status == "compressing"
     }
 }
