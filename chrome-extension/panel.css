@@ -334,16 +334,13 @@ body.mode-tab .app {
   gap: 10px;
 }
 
-.empty-icon-wrap {
-  width: 58px;
-  height: 58px;
-  border-radius: 16px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.empty-brand-icon {
+  width: 68px;
+  height: 68px;
+  border-radius: 15px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
   margin-bottom: 4px;
+  display: block;
 }
 
 .empty-title {

@@ -18,10 +18,13 @@ APP_SUPPORT_DIR="$HOME/Library/Application Support/SlimVid"
 TOKEN_FILE="$APP_SUPPORT_DIR/bridge.token"
 BRIDGE_PORT="17842"
 
-echo "==> 1/6 Generating macOS (.icns) & Chrome extension icons..."
+ICON_SOURCE="$PROJECT_DIR/Resources/AppIconSource.png"
+README_ICON="$PROJECT_DIR/docs/icon.png"
+
+echo "==> 1/6 Generating macOS (.icns), Chrome & README icons from AppIconSource.png..."
 rm -rf "$ICONSET_DIR" "$ICNS_PATH"
 mkdir -p "$BUILD_DIR" "$CHROME_ICONS_DIR"
-swift "$PROJECT_DIR/scripts/generate_icon.swift" "$ICONSET_DIR" "$CHROME_ICONS_DIR"
+swift "$PROJECT_DIR/scripts/generate_icon.swift" "$ICON_SOURCE" "$ICONSET_DIR" "$CHROME_ICONS_DIR" "$README_ICON"
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$ICNS_PATH"
 
 echo "==> 2/6 Building release arm64 binaries (SlimVid + SlimVidBridge)..."

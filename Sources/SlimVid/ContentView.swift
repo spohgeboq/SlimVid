@@ -164,14 +164,11 @@ struct ContentView: View {
     private var emptyDropZone: some View {
         VStack(spacing: 0) {
             VStack(spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.11))
-                        .frame(width: 68, height: 68)
-                    Image(systemName: "film.stack")
-                        .font(.system(size: 28, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                }
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 84, height: 84)
 
                 VStack(spacing: 6) {
                     Text("Перетащите видео сюда")

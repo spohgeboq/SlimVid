@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/icon.png" alt="SlimVid icon" width="128" height="128" />
+  <img src="docs/icon.png" alt="SlimVid icon" width="160" height="160" />
   <h1>SlimVid</h1>
   <p><strong>243 МБ → 14 МБ (−94%) за секунды. Перетащил видео, нажал ⌘V в Telegram.</strong></p>
   <p>Нативное macOS-приложение (Swift + SwiftUI) и расширение для Google Chrome поверх вашего локального <code>ffmpeg-full</code> на Apple Silicon.</p>
@@ -138,9 +138,11 @@ SlimVid/
 │   ├── SlimVidBridge/            # Локальный HTTP+SSE сервер (127.0.0.1:17842) + NSPasteboard / Finder
 │   └── SlimVidVerify/            # Автоматические unit- и E2E-тесты пайплайна сжатия
 ├── chrome-extension/             # Расширение Chrome Manifest V3 (Side Panel + Tab UI)
-├── Resources/Info.plist          # UTI видеоформатов, Dock Drop, параметры .app бандла
+├── Resources/
+│   ├── Info.plist                # UTI видеоформатов, Dock Drop, параметры .app бандла
+│   └── AppIconSource.png         # Исходник иконки приложения (1024×1024)
 └── scripts/
-    ├── generate_icon.swift       # Генератор векторной иконки (CoreGraphics → .icns + PNG)
+    ├── generate_icon.swift       # Генератор .icns (macOS), PNG-иконок Chrome и docs/icon.png
     └── build_app.sh              # Единый скрипт сборки, подписи, установки и настройки LaunchAgent
 ```
 
