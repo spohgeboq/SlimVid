@@ -78,7 +78,9 @@ struct SlimVidBridgeMain {
             intSource.resume()
             termSource.resume()
 
-            RunLoop.main.run()
+            // Run full AppKit event loop (accessory/LSUIElement policy = no Dock icon, no menu bar)
+            // so FloatingPillHUD animations, 5s auto-dismiss, swipe-right gestures, and buttons work natively.
+            app.run()
         } catch {
             fputs("SlimVidBridge fatal error: \(error)\n", stderr)
             exit(1)

@@ -423,7 +423,14 @@ final class QueueViewModel {
                 let ratio = Double(batchOriginalBytes - batchCompressedBytes) / Double(batchOriginalBytes)
                 return Int((ratio * 100.0).rounded())
             }()
-            let changeBadge = pct > 0 ? "−\(pct)%" : (pct < 0 ? "+\(abs(pct))%" : "0%")
+            let changeBadge: String = {
+                let raw = pct > 0 ? "−\(pct)%" : (pct < 0 ? "+\(abs(pct))%" : "0%")
+                if batchCompletedCount == 1,
+                   let lastAudio = jobs.last(where: { if case .completed = $0.state { return $0.preset.isAudioOnly } else { return false } }) {
+                    return "\(lastAudio.preset.shortBadge) \(raw)"
+                }
+                return raw
+            }()
 
             let headline: String
             let subtitle: String

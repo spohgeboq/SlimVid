@@ -40,17 +40,63 @@ if [[ ! -x "$EXECUTABLE_PATH" || ! -x "$BRIDGE_PATH" ]]; then
     exit 1
 fi
 
-echo "==> 3/6 Assembling ${APP_NAME}.app bundle..."
+echo "==> 3/6 Assembling ${APP_NAME}.app + isolated ${BRIDGE_NAME}.app helper bundle..."
 rm -rf "$APP_BUNDLE"
+HELPER_APP="$APP_BUNDLE/Contents/Helpers/${BRIDGE_NAME}.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$HELPER_APP/Contents/MacOS" "$HELPER_APP/Contents/Resources"
+
 cp "$EXECUTABLE_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-cp "$BRIDGE_PATH" "$APP_BUNDLE/Contents/MacOS/$BRIDGE_NAME"
-chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$BRIDGE_NAME"
+chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$PROJECT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp "$ICNS_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 printf "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
 
+# Separate helper bundle ID (com.nurkasym.slimvid.bridge + LSUIElement) prevents LaunchServices
+# from colliding with SlimVid.app's GUI launch & Finder NSServices port!
+cp "$BRIDGE_PATH" "$HELPER_APP/Contents/MacOS/$BRIDGE_NAME"
+chmod +x "$HELPER_APP/Contents/MacOS/$BRIDGE_NAME"
+cp "$ICNS_PATH" "$HELPER_APP/Contents/Resources/AppIcon.icns"
+printf "APPL????" > "$HELPER_APP/Contents/PkgInfo"
+cat > "$HELPER_APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ru</string>
+    <key>CFBundleDisplayName</key>
+    <string>SlimVidBridge</string>
+    <key>CFBundleExecutable</key>
+    <string>${BRIDGE_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>${LAUNCH_AGENT_LABEL}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${BRIDGE_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.3.0</string>
+    <key>CFBundleVersion</key>
+    <string>4</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
+EOF
+
 echo "==> 4/6 Ad-hoc code signing ${APP_NAME}.app..."
+/usr/bin/codesign --force --sign - "$HELPER_APP"
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
 
@@ -98,7 +144,7 @@ if [[ "${1:-}" != "--no-install" ]]; then
     <string>${LAUNCH_AGENT_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${INSTALL_PATH}/Contents/MacOS/${BRIDGE_NAME}</string>
+        <string>${INSTALL_PATH}/Contents/Helpers/${BRIDGE_NAME}.app/Contents/MacOS/${BRIDGE_NAME}</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>

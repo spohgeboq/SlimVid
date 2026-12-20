@@ -28,22 +28,28 @@ public struct FloatingPillPayload: Sendable {
     }
 }
 
-/// Non-activating macOS Floating HUD Pill (like Clop / Shottr) that glides smoothly into the corner
-/// of the screen right after compression or download without stealing focus from Telegram / Chrome / Notion.
+/// Non-activating macOS Floating HUD Pill (like native macOS notifications / Clop).
+/// - Never steals focus from Telegram / Chrome / Finder.
+/// - Auto-dismisses unconditionally after 5 seconds.
+/// - Supports smooth swipe-right to dismiss via BOTH two-finger trackpad scroll AND click-and-drag, plus `×`.
 @MainActor
 public final class FloatingPillHUD {
     public static let shared = FloatingPillHUD()
 
     private var panel: FloatingHUDPanel?
-    private var dismissTask: Task<Void, Never>?
-    private var isHovered = false
-    private let displayDuration: TimeInterval = 4.6
+    private var dismissTimer: Timer?
+    private var baseOrigin: NSPoint = .zero
+    private var swipeOffsetX: CGFloat = 0
+    private var swipeSnapBackTimer: Timer?
+    private var isDismissing = false
+    private let displayDuration: TimeInterval = 5.0
 
     private init() {}
 
     public func show(_ payload: FloatingPillPayload) {
-        dismissTask?.cancel()
-        dismissTask = nil
+        cancelTimers()
+        isDismissing = false
+        swipeOffsetX = 0
 
         let iconImage = Self.loadAppIcon()
         let contentView = FloatingPillView(
@@ -53,23 +59,22 @@ public final class FloatingPillHUD {
                 if !payload.fileURLs.isEmpty {
                     NSWorkspace.shared.activateFileViewerSelecting(payload.fileURLs)
                 }
-                self?.dismiss()
+                self?.dismiss(animated: true)
             },
             onClose: { [weak self] in
-                self?.dismiss()
-            },
-            onHoverChange: { [weak self] hovering in
-                self?.setHovering(hovering)
+                self?.dismiss(animated: true)
             }
         )
 
-        let hosting = NSHostingController(rootView: contentView)
-        hosting.view.wantsLayer = true
-        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        let hosting = FirstMouseHostingView(rootView: contentView)
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
 
-        let fittingSize = hosting.view.fittingSize
-        let pillWidth = max(310, min(420, fittingSize.width))
-        let pillHeight = max(64, fittingSize.height)
+        let fittingSize = hosting.fittingSize
+        let pillWidth = max(316, min(420, ceil(fittingSize.width)))
+        let pillHeight = max(64, ceil(fittingSize.height))
+        let pillSize = NSSize(width: pillWidth, height: pillHeight)
+        hosting.frame = NSRect(origin: .zero, size: pillSize)
 
         let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
             ?? NSScreen.main
@@ -82,16 +87,17 @@ public final class FloatingPillHUD {
             x: visibleFrame.maxX - pillWidth - marginRight,
             y: visibleFrame.maxY - pillHeight - marginTop
         )
-        let startOrigin = NSPoint(x: finalOrigin.x + 28, y: finalOrigin.y)
+        let startOrigin = NSPoint(x: finalOrigin.x + 36, y: finalOrigin.y)
+        self.baseOrigin = finalOrigin
 
         if let existing = panel {
-            existing.contentViewController = hosting
-            existing.setFrame(NSRect(origin: finalOrigin, size: NSSize(width: pillWidth, height: pillHeight)), display: true)
+            existing.contentView = hosting
+            existing.setFrame(NSRect(origin: finalOrigin, size: pillSize), display: true)
             existing.alphaValue = 1.0
             existing.orderFrontRegardless()
         } else {
             let newPanel = FloatingHUDPanel(
-                contentRect: NSRect(origin: startOrigin, size: NSSize(width: pillWidth, height: pillHeight)),
+                contentRect: NSRect(origin: startOrigin, size: pillSize),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -100,45 +106,60 @@ public final class FloatingPillHUD {
             newPanel.backgroundColor = .clear
             newPanel.hasShadow = true
             newPanel.level = .floating
+            newPanel.isFloatingPanel = true
+            newPanel.becomesKeyOnlyIfNeeded = true
             newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             newPanel.isMovableByWindowBackground = false
             newPanel.hidesOnDeactivate = false
             newPanel.ignoresMouseEvents = false
-            newPanel.contentViewController = hosting
+            newPanel.isReleasedWhenClosed = false
+            newPanel.onSwipeDelta = { [weak self] deltaX in
+                self?.handleHorizontalSwipeDelta(deltaX)
+            }
+            newPanel.onSwipeEnded = { [weak self] in
+                self?.handleHorizontalSwipeEnded()
+            }
+            newPanel.contentView = hosting
             newPanel.alphaValue = 0.0
             newPanel.orderFrontRegardless()
 
             self.panel = newPanel
 
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.26
+                ctx.duration = 0.24
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 newPanel.animator().alphaValue = 1.0
-                newPanel.animator().setFrame(
-                    NSRect(origin: finalOrigin, size: NSSize(width: pillWidth, height: pillHeight)),
-                    display: true
-                )
+                newPanel.animator().setFrame(NSRect(origin: finalOrigin, size: pillSize), display: true)
             }
         }
 
-        scheduleAutoDismiss()
+        scheduleAutoDismiss(after: displayDuration)
     }
 
-    public func dismiss() {
-        dismissTask?.cancel()
-        dismissTask = nil
+    public func dismiss(animated: Bool = true) {
+        cancelTimers()
         guard let currentPanel = panel else { return }
         self.panel = nil
+        self.isDismissing = true
+        self.swipeOffsetX = 0
 
+        guard animated else {
+            currentPanel.orderOut(nil)
+            currentPanel.close()
+            self.isDismissing = false
+            return
+        }
+
+        let currentFrame = currentPanel.frame
         let exitFrame = NSRect(
-            x: currentPanel.frame.origin.x + 20,
-            y: currentPanel.frame.origin.y,
-            width: currentPanel.frame.width,
-            height: currentPanel.frame.height
+            x: max(currentFrame.origin.x, baseOrigin.x) + 96,
+            y: currentFrame.origin.y,
+            width: currentFrame.width,
+            height: currentFrame.height
         )
 
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
+            ctx.duration = 0.20
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             currentPanel.animator().alphaValue = 0.0
             currentPanel.animator().setFrame(exitFrame, display: true)
@@ -146,34 +167,89 @@ public final class FloatingPillHUD {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     currentPanel.orderOut(nil)
+                    currentPanel.close()
                 }
             }
         })
-    }
 
-    private func setHovering(_ hovering: Bool) {
-        isHovered = hovering
-        if hovering {
-            dismissTask?.cancel()
-            dismissTask = nil
-        } else {
-            scheduleAutoDismiss(delay: 2.0)
+        // Hard safety teardown: guarantee the panel is NEVER left stuck even if animation callback doesn't fire.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            MainActor.assumeIsolated {
+                currentPanel.orderOut(nil)
+                currentPanel.close()
+            }
         }
     }
 
-    private func scheduleAutoDismiss(delay: TimeInterval? = nil) {
-        dismissTask?.cancel()
-        guard !isHovered else { return }
-        let waitSeconds = delay ?? displayDuration
-        dismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(waitSeconds))
-            guard !Task.isCancelled else { return }
-            self?.dismiss()
+    // MARK: - Swipe-Right Gesture Handling
+
+    private func handleHorizontalSwipeDelta(_ deltaRight: CGFloat) {
+        guard !isDismissing, let currentPanel = panel else { return }
+
+        swipeSnapBackTimer?.invalidate()
+        swipeSnapBackTimer = nil
+
+        swipeOffsetX = max(0, swipeOffsetX + deltaRight)
+        let origin = NSPoint(x: baseOrigin.x + swipeOffsetX, y: baseOrigin.y)
+        currentPanel.setFrameOrigin(origin)
+        currentPanel.alphaValue = max(0.12, 1.0 - (swipeOffsetX / 150.0))
+
+        if swipeOffsetX >= 72 {
+            dismiss(animated: true)
+            return
         }
+
+        // If momentum scroll events stop without an explicit `.ended` phase, snap back or dismiss shortly after.
+        let snapTimer = Timer(timeInterval: 0.16, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleHorizontalSwipeEnded()
+            }
+        }
+        RunLoop.main.add(snapTimer, forMode: .common)
+        swipeSnapBackTimer = snapTimer
+    }
+
+    private func handleHorizontalSwipeEnded() {
+        swipeSnapBackTimer?.invalidate()
+        swipeSnapBackTimer = nil
+
+        guard !isDismissing, let currentPanel = panel else { return }
+        if swipeOffsetX >= 36 {
+            dismiss(animated: true)
+            return
+        }
+
+        swipeOffsetX = 0
+        let targetFrame = NSRect(origin: baseOrigin, size: currentPanel.frame.size)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            currentPanel.animator().alphaValue = 1.0
+            currentPanel.animator().setFrame(targetFrame, display: true)
+        }
+    }
+
+    // MARK: - Timers
+
+    private func scheduleAutoDismiss(after seconds: TimeInterval) {
+        dismissTimer?.invalidate()
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.dismiss(animated: true)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dismissTimer = timer
+    }
+
+    private func cancelTimers() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        swipeSnapBackTimer?.invalidate()
+        swipeSnapBackTimer = nil
     }
 
     private static func loadAppIcon() -> NSImage? {
-        // Works both inside SlimVid.app AND when invoked from background SlimVidBridge!
         let bundleIcon = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/AppIcon.icns")
         if let img = NSImage(contentsOf: bundleIcon) {
             return img
@@ -186,9 +262,81 @@ public final class FloatingPillHUD {
     }
 }
 
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
+/// Non-activating panel that intercepts BOTH two-finger trackpad swipes right (`scrollWheel`)
+/// AND click-and-drag right (`leftMouseDragged`) anywhere on the pill, while forwarding normal
+/// clicks directly to the Finder and Close buttons.
 private final class FloatingHUDPanel: NSPanel {
+    var onSwipeDelta: ((CGFloat) -> Void)?
+    var onSwipeEnded: (() -> Void)?
+
+    private var dragStartScreenX: CGFloat?
+    private var lastDragScreenX: CGFloat?
+    private var isDraggingHorizontally = false
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .scrollWheel:
+            if event.phase == .ended || event.phase == .cancelled || event.momentumPhase == .ended {
+                onSwipeEnded?()
+                return
+            }
+            let rawX = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : (event.scrollingDeltaX * 14.0)
+            let rightDelta = event.isDirectionInvertedFromDevice ? rawX : -rawX
+            if abs(rightDelta) > 0.25 {
+                onSwipeDelta?(rightDelta)
+                return
+            }
+            super.sendEvent(event)
+
+        case .leftMouseDown:
+            dragStartScreenX = NSEvent.mouseLocation.x
+            lastDragScreenX = dragStartScreenX
+            isDraggingHorizontally = false
+            super.sendEvent(event)
+
+        case .leftMouseDragged:
+            let currentX = NSEvent.mouseLocation.x
+            if dragStartScreenX == nil {
+                dragStartScreenX = currentX
+                lastDragScreenX = currentX
+            }
+            let startX = dragStartScreenX ?? currentX
+            let prevX = lastDragScreenX ?? currentX
+            lastDragScreenX = currentX
+
+            if !isDraggingHorizontally && abs(currentX - startX) >= 8 {
+                isDraggingHorizontally = true
+            }
+            if isDraggingHorizontally {
+                onSwipeDelta?(currentX - prevX)
+                return
+            }
+            super.sendEvent(event)
+
+        case .leftMouseUp:
+            let wasDragging = isDraggingHorizontally
+            dragStartScreenX = nil
+            lastDragScreenX = nil
+            isDraggingHorizontally = false
+            if wasDragging {
+                onSwipeEnded?()
+                return
+            }
+            super.sendEvent(event)
+
+        default:
+            super.sendEvent(event)
+        }
+    }
 }
 
 private struct FloatingPillView: View {
@@ -196,7 +344,6 @@ private struct FloatingPillView: View {
     let iconImage: NSImage?
     let onRevealInFinder: () -> Void
     let onClose: () -> Void
-    let onHoverChange: (Bool) -> Void
 
     var body: some View {
         HStack(spacing: 11) {
@@ -283,7 +430,7 @@ private struct FloatingPillView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Закрыть")
+                .help("Закрыть (или смахните вправо)")
             }
         }
         .padding(.horizontal, 13)
@@ -297,8 +444,5 @@ private struct FloatingPillView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
-        .onHover { hovering in
-            onHoverChange(hovering)
-        }
     }
 }
