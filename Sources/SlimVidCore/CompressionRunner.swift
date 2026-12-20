@@ -27,6 +27,10 @@ public final class CompressionRunner: @unchecked Sendable {
             throw SlimVidError.cancelled
         }
 
+        if preset.isAudioOnly && !metadata.hasAudio {
+            throw SlimVidError.noAudioStream(inputURL.lastPathComponent)
+        }
+
         let startTime = Date()
         if let outputDirectory {
             try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
@@ -35,11 +39,14 @@ public final class CompressionRunner: @unchecked Sendable {
             for: inputURL,
             outputDirectory: outputDirectory,
             outputStem: outputStem,
+            suffix: preset.outputSuffix,
+            fileExtension: preset.outputExtension,
             reserve: true
         )
         let temporaryURL = pathResolver.makeTemporaryOutputURL(
             for: inputURL,
             outputDirectory: outputDirectory,
+            fileExtension: preset.outputExtension,
             jobID: jobID
         )
 
@@ -87,7 +94,9 @@ public final class CompressionRunner: @unchecked Sendable {
                 preferredDestination: reservedDestination,
                 inputURL: inputURL,
                 outputDirectory: outputDirectory,
-                outputStem: outputStem
+                outputStem: outputStem,
+                suffix: preset.outputSuffix,
+                fileExtension: preset.outputExtension
             )
 
             let finalSize = fileSize(at: finalURL)

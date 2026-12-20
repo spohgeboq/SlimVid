@@ -18,9 +18,37 @@ public enum FFmpegCommandBuilder {
             "-v", "error",
             "-stats_period", "0.25",
             "-progress", "pipe:1",
-            "-i", inputPath,
-            "-map", "0:v:\(metadata.videoStreamOrdinal)"
+            "-i", inputPath
         ]
+
+        // Audio-only extraction modes (MP3 / M4A)
+        if preset == .audioMP3 {
+            args += [
+                "-vn",
+                "-map", "0:a:0",
+                "-c:a", "libmp3lame",
+                "-b:a", "192k",
+                "-ar", "44100",
+                "-f", "mp3",
+                outputPath
+            ]
+            return args
+        }
+
+        if preset == .audioM4A {
+            args += [
+                "-vn",
+                "-map", "0:a:0",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                "-f", "ipod",
+                outputPath
+            ]
+            return args
+        }
+
+        args += ["-map", "0:v:\(metadata.videoStreamOrdinal)"]
 
         // Video filter: guarantee even dimensions for yuv420p, and downscale cleanly for webLightweight.
         if let vf = buildVideoFilter(metadata: metadata, preset: preset) {

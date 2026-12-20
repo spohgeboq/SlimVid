@@ -109,6 +109,16 @@ struct SlimVidApp: App {
                 }
                 .keyboardShortcut("3", modifiers: .command)
 
+                Button("Только звук (MP3)") {
+                    viewModel.selectedPreset = .audioMP3
+                }
+                .keyboardShortcut("4", modifiers: .command)
+
+                Button("Только звук (M4A)") {
+                    viewModel.selectedPreset = .audioM4A
+                }
+                .keyboardShortcut("5", modifiers: .command)
+
                 Divider()
 
                 Button("Очистить завершённые") {

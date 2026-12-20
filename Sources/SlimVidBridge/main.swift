@@ -48,9 +48,10 @@ struct SlimVidBridgeMain {
             return 17842
         }()
 
-        // Initialize AppKit in background-only mode (no Dock icon, no menu bar) so NSPasteboard & NSWorkspace work seamlessly.
+        // Initialize AppKit in accessory (LSUIElement) mode: zero Dock icon and zero menu bar,
+        // while allowing non-activating Floating Pill HUD panels and NSOpenPanel to display cleanly.
         let app = NSApplication.shared
-        app.setActivationPolicy(.prohibited)
+        app.setActivationPolicy(.accessory)
 
         do {
             let token = try TokenManager.loadOrCreateToken()

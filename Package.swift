@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "SlimVidCore", targets: ["SlimVidCore"]),
+        .library(name: "SlimVidHUD", targets: ["SlimVidHUD"]),
         .executable(name: "SlimVid", targets: ["SlimVid"]),
         .executable(name: "SlimVidBridge", targets: ["SlimVidBridge"])
     ],
@@ -16,14 +17,19 @@ let package = Package(
             name: "SlimVidCore",
             path: "Sources/SlimVidCore"
         ),
+        .target(
+            name: "SlimVidHUD",
+            dependencies: ["SlimVidCore"],
+            path: "Sources/SlimVidHUD"
+        ),
         .executableTarget(
             name: "SlimVid",
-            dependencies: ["SlimVidCore"],
+            dependencies: ["SlimVidCore", "SlimVidHUD"],
             path: "Sources/SlimVid"
         ),
         .executableTarget(
             name: "SlimVidBridge",
-            dependencies: ["SlimVidCore"],
+            dependencies: ["SlimVidCore", "SlimVidHUD"],
             path: "Sources/SlimVidBridge"
         ),
         .executableTarget(

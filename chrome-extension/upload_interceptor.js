@@ -360,10 +360,14 @@
       title.textContent = job.fileName || "Видео";
       sub.textContent = "Чтение метаданных (ffprobe)…";
     } else if (status === "compressing") {
-      title.textContent = `Сжимаю «${job.fileName || "видео"}»`;
+      const isAudio = job.preset === "audioMP3" || job.preset === "audioM4A";
+      const outExt = job.preset === "audioMP3" ? "MP3" : job.preset === "audioM4A" ? "M4A" : "MP4";
+      title.textContent = isAudio
+        ? `Извлекаю ${outExt}: «${job.fileName || "видео"}»`
+        : `Сжимаю «${job.fileName || "видео"}»`;
       const pct = Math.round((job.fraction || 0) * 100);
       if (job.isFinalizing) {
-        sub.textContent = "99% · Финализация MP4…";
+        sub.textContent = `99% · Финализация ${outExt}…`;
       } else {
         const parts = [`${pct}%`];
         if (job.etaText) parts.push(`осталось ${job.etaText}`);
@@ -371,7 +375,10 @@
         sub.textContent = parts.join(" · ");
       }
     } else if (status === "downloaded") {
-      title.textContent = `✓ Сохранено: ${job.outputFileName || job.fileName}`;
+      const isAudio = job.preset === "audioMP3" || job.preset === "audioM4A";
+      title.textContent = isAudio
+        ? `✓ Звук готов: ${job.outputFileName || job.fileName}`
+        : `✓ Сохранено: ${job.outputFileName || job.fileName}`;
       sub.textContent = `~/Downloads · ${job.originalSizeText || ""}${job.metadataSummary ? " · " + job.metadataSummary : ""}`;
     } else if (status === "completed") {
       title.textContent = `✓ Готово: ${job.outputFileName || job.fileName}`;

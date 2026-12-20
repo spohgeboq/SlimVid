@@ -13,21 +13,47 @@
       title: "Баланс",
       badge: "Баланс",
       crf: 24,
+      isAudio: false,
+      ext: "mp4",
       subtitle: "Родное разрешение и FPS · CRF 24 · как оригинал"
     },
     maxQuality: {
       title: "Макс. качество",
       badge: "Макс. качество",
       crf: 20,
+      isAudio: false,
+      ext: "mp4",
       subtitle: "Родное разрешение и FPS · CRF 20 · максимум деталей"
     },
     webLightweight: {
       title: "Суперлёгкое",
       badge: "Web / TG",
       crf: 25,
+      isAudio: false,
+      ext: "mp4",
       subtitle: "До 1920px · макс. 30 fps · CRF 25 · Web / Telegram"
+    },
+    audioMP3: {
+      title: "Звук MP3",
+      badge: "MP3",
+      crf: 0,
+      isAudio: true,
+      ext: "mp3",
+      subtitle: "Только звук · MP3 192 kbps · из видео и ссылок"
+    },
+    audioM4A: {
+      title: "Звук M4A",
+      badge: "M4A",
+      crf: 0,
+      isAudio: true,
+      ext: "m4a",
+      subtitle: "Только звук · M4A (AAC 192k) · нативный Apple"
     }
   };
+
+  function isAudioPreset(key) {
+    return key === "audioMP3" || key === "audioM4A";
+  }
 
   // DOM
   const statusPill = document.getElementById("status-pill");
@@ -35,11 +61,20 @@
   const openTabBtn = document.getElementById("open-tab-btn");
   const segBtns = Array.from(document.querySelectorAll(".seg-btn"));
   const presetSubtitle = document.getElementById("preset-subtitle");
+  const audioFmtToggle = document.getElementById("audio-fmt-toggle");
+  const audioFmtBtns = Array.from(document.querySelectorAll(".audio-fmt-btn"));
   const downloadTabBtn = document.getElementById("download-tab-btn");
+  const downloadTabLabel = document.getElementById("download-tab-label");
   const urlForm = document.getElementById("url-form");
   const urlInput = document.getElementById("url-input");
   const urlSubmitBtn = document.getElementById("url-submit-btn");
+  const timeStartInput = document.getElementById("time-start");
+  const timeEndInput = document.getElementById("time-end");
+  const timeClearBtn = document.getElementById("time-clear-btn");
+  const timeHint = document.getElementById("time-hint");
+  const autoCompressDlRow = document.getElementById("auto-compress-dl-row");
   const autoCompressDlCheck = document.getElementById("auto-compress-dl");
+  const autoCompressDlLabel = document.getElementById("auto-compress-dl-label");
   const autoCopyToggle = document.getElementById("auto-copy-toggle");
   const autoInterceptToggle = document.getElementById("auto-intercept-toggle");
   const siteExcludeBtn = document.getElementById("site-exclude-btn");
@@ -49,6 +84,7 @@
   const offlineBanner = document.getElementById("offline-banner");
   const retryConnectBtn = document.getElementById("retry-connect-btn");
   const emptyState = document.getElementById("empty-state");
+  const emptyTitle = document.getElementById("empty-title");
   const queueState = document.getElementById("queue-state");
   const pickFilesBtn = document.getElementById("pick-files-btn");
   const addMoreBtn = document.getElementById("add-more-btn");
@@ -58,11 +94,13 @@
   const savedTotalEl = document.getElementById("saved-total");
   const clearBtn = document.getElementById("clear-btn");
   const dropOverlay = document.getElementById("drop-overlay");
+  const dropOverlayTitle = document.getElementById("drop-overlay-title");
   const dropOverlayPreset = document.getElementById("drop-overlay-preset");
   const fileInput = document.getElementById("file-input");
 
   // State
   let selectedPreset = "balanced";
+  let lastAudioPreset = "audioMP3";
   let autoCompressAfterDownload = false;
   let autoCopyToClipboard = true;
   let autoCompressUploads = true;
@@ -178,17 +216,57 @@
   function setPreset(key, persist = true) {
     if (!PRESETS[key]) return;
     selectedPreset = key;
+    const audioMode = isAudioPreset(key);
+    if (audioMode) lastAudioPreset = key;
+
+    const activeTabKey = audioMode ? "audio" : key;
     segBtns.forEach((btn) => {
-      const active = btn.dataset.preset === key;
+      const active = btn.dataset.preset === activeTabKey;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
+
+    audioFmtToggle.classList.toggle("hidden", !audioMode);
+    audioFmtBtns.forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.audioPreset === key);
+    });
+
     const info = PRESETS[key];
     presetSubtitle.textContent = info.subtitle;
-    dropOverlayPreset.textContent = `Пресет: ${info.title} · CRF ${info.crf}`;
+    if (audioMode) {
+      downloadTabLabel.textContent = `Звук ${info.badge}`;
+      autoCompressDlCheck.disabled = true;
+      autoCompressDlRow.classList.add("is-disabled");
+      autoCompressDlLabel.textContent = `Скачает сразу аудио (${info.badge})`;
+      emptyTitle.textContent = `Вытащить звук (${info.badge})`;
+      dropOverlayTitle.textContent = `Отпустите, чтобы извлечь ${info.badge}`;
+      dropOverlayPreset.textContent = `Только звук · ${info.badge} 192 kbps`;
+    } else {
+      downloadTabLabel.textContent = "С вкладки";
+      autoCompressDlCheck.disabled = false;
+      autoCompressDlRow.classList.remove("is-disabled");
+      autoCompressDlLabel.textContent = "Сжимать сразу после скачивания";
+      emptyTitle.textContent = "Перетащите видео сюда";
+      dropOverlayTitle.textContent = "Отпустите, чтобы сжать";
+      dropOverlayPreset.textContent = `Пресет: ${info.title} · CRF ${info.crf}`;
+    }
+
     if (persist && chrome.storage && chrome.storage.local) {
       chrome.storage.local.set({ selectedPreset: key });
     }
+    render();
+  }
+
+  function updateTimecodeControls() {
+    const hasValues = Boolean(timeStartInput.value.trim() || timeEndInput.value.trim());
+    timeClearBtn.classList.toggle("hidden", !hasValues);
+    timeHint.classList.toggle("hidden", hasValues);
+  }
+
+  function isValidTimecodeFormat(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) return true;
+    return /^(\d+(?:[.,]\d+)?|\d+:[0-5]?\d(?:[.,]\d+)?|\d+:[0-5]?\d:[0-5]?\d(?:[.,]\d+)?)$/.test(trimmed);
   }
 
   function showBanner(text, kind = "info") {
@@ -312,22 +390,8 @@
     es.addEventListener("job", (ev) => {
       try {
         const job = JSON.parse(ev.data);
-        const old = serverJobs.get(job.id);
         serverJobs.set(job.id, job);
-
-        if (job.status === "completed" && (!old || old.status !== "completed")) {
-          batchCompleted.push(job);
-        } else if (job.status === "downloaded" && (!old || old.status !== "downloaded")) {
-          if (chrome.runtime && chrome.runtime.sendMessage) {
-            chrome.runtime.sendMessage({
-              type: "NOTIFY_BATCH_DONE",
-              title: `Видео скачано: ${job.outputFileName || job.fileName}`,
-              message: `Сохранено в Downloads (${job.originalSizeText || ""}). Можно сразу сжать в SlimVid.`
-            }).catch(() => {});
-          }
-        }
-
-        checkBatchNotification();
+        prevActiveCount = countActiveJobs();
         render();
       } catch (e) {
         console.warn("SlimVid job parse error:", e);
@@ -421,6 +485,13 @@
       }
     }
 
+    const startTime = timeStartInput.value.trim();
+    const endTime = timeEndInput.value.trim();
+    if (!isValidTimecodeFormat(startTime) || !isValidTimecodeFormat(endTime)) {
+      showBanner("Неверный таймкод. Используйте ММ:СС или ЧЧ:ММ:СС (например, 01:15).", "warn");
+      return;
+    }
+
     downloadTabBtn.disabled = true;
     urlSubmitBtn.disabled = true;
 
@@ -429,7 +500,9 @@
         type: "DOWNLOAD_ACTIVE_TAB",
         url: explicitUrl ? explicitUrl.trim() : "",
         autoCompress: autoCompressAfterDownload,
-        preset: selectedPreset
+        preset: selectedPreset,
+        startTime: startTime || null,
+        endTime: endTime || null
       },
       (res) => {
         downloadTabBtn.disabled = !bridgeReady;
@@ -796,11 +869,14 @@
     const thumb = document.createElement("div");
     thumb.className = "thumb";
     const thumbData = thumbnails.get(job.id);
-    if (thumbData) {
+    const jobIsAudio = isAudioPreset(job.preset);
+    if (thumbData && !jobIsAudio) {
       const img = document.createElement("img");
       img.src = thumbData;
       img.alt = "";
       thumb.appendChild(img);
+    } else if (jobIsAudio) {
+      thumb.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M9 18V6L20 4V16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" stroke="currentColor" stroke-width="1.8"/><circle cx="17.5" cy="16" r="2.5" stroke="currentColor" stroke-width="1.8"/></svg>`;
     } else if (job.kind === "download") {
       thumb.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V15M12 15L8.8 11.8M12 15L15.2 11.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     } else {
@@ -835,6 +911,9 @@
     if (job.kind === "intercept") {
       badge.className = "preset-badge web-tag";
       badge.textContent = "На сайт";
+    } else if (jobIsAudio) {
+      badge.className = "preset-badge web-tag";
+      badge.textContent = job.presetBadge || PRESETS[job.preset]?.badge || "MP3";
     } else if (job.status === "downloading" || job.status === "downloaded") {
       badge.className = "preset-badge web-tag";
       badge.textContent = "С сайта";
@@ -899,9 +978,10 @@
       card.appendChild(buildProgressBlock(0, "Чтение метаданных…", true, () => cancelJob(job.id)));
     } else if (job.status === "compressing") {
       const pct = Math.round((job.fraction || 0) * 100);
+      const outExt = (PRESETS[job.preset]?.ext || "mp4").toUpperCase();
       let label;
       if (job.isFinalizing) {
-        label = "<strong>99%</strong> · Финализация MP4…";
+        label = `<strong>99%</strong> · Финализация ${outExt}…`;
       } else {
         const parts = [`<strong>${pct}%</strong>`];
         if (job.etaText) parts.push(`осталось ${job.etaText}`);
@@ -921,8 +1001,8 @@
       stats.appendChild(sizeEl);
 
       const pill = document.createElement("span");
-      pill.className = "change-pill dl";
-      pill.textContent = "Скачано";
+      pill.className = "change-pill " + (jobIsAudio ? "saved" : "dl");
+      pill.textContent = jobIsAudio ? (PRESETS[job.preset]?.badge || "Аудио") : "Скачано";
       stats.appendChild(pill);
       row.appendChild(stats);
 
@@ -932,8 +1012,11 @@
       if (job.canCompress) {
         const compBtn = document.createElement("button");
         compBtn.className = "btn btn-accent-soft btn-sm";
-        compBtn.textContent = "Сжать";
-        compBtn.title = `Сжать скачанный файл пресетом «${PRESETS[selectedPreset].title}»`;
+        const curAudio = isAudioPreset(selectedPreset);
+        compBtn.textContent = curAudio ? `В ${PRESETS[selectedPreset].badge}` : "Сжать";
+        compBtn.title = curAudio
+          ? `Извлечь только звук (${PRESETS[selectedPreset].badge}) из скачанного видео`
+          : `Сжать скачанный файл пресетом «${PRESETS[selectedPreset].title}»`;
         compBtn.addEventListener("click", () => compressDownloadedJob(job.id));
         actions.appendChild(compBtn);
       }
@@ -1053,7 +1136,33 @@
   // MARK: - Event Listeners
 
   segBtns.forEach((btn) => {
-    btn.addEventListener("click", () => setPreset(btn.dataset.preset));
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.preset;
+      setPreset(p === "audio" ? lastAudioPreset : p);
+    });
+  });
+
+  audioFmtBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setPreset(btn.dataset.audioPreset);
+    });
+  });
+
+  timeStartInput.addEventListener("input", updateTimecodeControls);
+  timeEndInput.addEventListener("input", updateTimecodeControls);
+  timeClearBtn.addEventListener("click", () => {
+    timeStartInput.value = "";
+    timeEndInput.value = "";
+    updateTimecodeControls();
+  });
+
+  [timeStartInput, timeEndInput].forEach((inputEl) => {
+    inputEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        triggerWebDownload(urlInput.value.trim());
+      }
+    });
   });
 
   downloadTabBtn.addEventListener("click", () => triggerWebDownload(""));
@@ -1181,6 +1290,12 @@
     } else if (ev.key === "3") {
       ev.preventDefault();
       setPreset("webLightweight");
+    } else if (ev.key === "4") {
+      ev.preventDefault();
+      setPreset("audioMP3");
+    } else if (ev.key === "5") {
+      ev.preventDefault();
+      setPreset("audioM4A");
     } else if (ev.key.toLowerCase() === "o") {
       ev.preventDefault();
       if (!pickFilesBtn.disabled) openFilePicker();

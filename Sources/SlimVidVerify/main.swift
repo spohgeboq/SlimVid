@@ -128,7 +128,8 @@ struct SlimVidVerify {
             ("4. ProgressParser computes fraction & ETA cleanly", testProgressParser),
             ("5. E2E Balanced (CRF 24): odd 2561x1441 60fps silent .mov with Cyrillic + NBSP", testE2EBalancedSilentOddRetina),
             ("6. E2E Audio + Web/Telegram preset (downscale 2560->1920 @ <=30fps & no-upscale 720p@24fps)", testE2EAudioAndWebLightweight),
-            ("7. E2E Cancellation cleans up temporary file", testE2ECancellationCleanup)
+            ("7. E2E Cancellation cleans up temporary file", testE2ECancellationCleanup),
+            ("8. E2E Audio-only extraction (MP3 / M4A) & silent-video guard", testE2EAudioOnlyExtraction)
         ]
 
         var passed = 0
@@ -439,5 +440,85 @@ struct SlimVidVerify {
         // Verify zero temp files or partial _compressed.mp4 files remain in folder.
         let contents = try FileManager.default.contentsOfDirectory(atPath: tempDir.path(percentEncoded: false))
         try expectEqual(contents, ["Отмена теста.mov"], "Expected clean folder with only original file after cancellation")
+    }
+
+    static func testE2EAudioOnlyExtraction() async throws {
+        let binaries = try FFmpegLocator.locate()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SlimVidE2E-Audio-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let withAudioURL = tempDir.appendingPathComponent("Запись\u{00A0}интервью.mov")
+        try generateTestVideo(
+            ffmpegURL: binaries.ffmpegURL,
+            outputURL: withAudioURL,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            durationSeconds: 2,
+            withAudio: true,
+            highBitrateSource: false
+        )
+        let meta = try await FFprobeService.probe(url: withAudioURL, ffprobeURL: binaries.ffprobeURL)
+        let runner = CompressionRunner()
+
+        let mp3Res = try await runner.compress(
+            jobID: UUID(),
+            inputURL: withAudioURL,
+            metadata: meta,
+            preset: .audioMP3,
+            binaries: binaries,
+            moveOriginalToTrash: false,
+            onProgress: { _ in }
+        )
+        try expectEqual(mp3Res.outputURL.lastPathComponent, "Запись\u{00A0}интервью_audio.mp3")
+        let mp3Meta = try await FFprobeService.probe(url: mp3Res.outputURL, ffprobeURL: binaries.ffprobeURL, allowAudioOnly: true)
+        try expect(mp3Meta.hasAudio && mp3Meta.videoCodec == nil, "Expected audio-only MP3")
+        try expectEqual(mp3Meta.audioCodec, "mp3")
+
+        let m4aRes = try await runner.compress(
+            jobID: UUID(),
+            inputURL: withAudioURL,
+            metadata: meta,
+            preset: .audioM4A,
+            binaries: binaries,
+            moveOriginalToTrash: false,
+            onProgress: { _ in }
+        )
+        try expectEqual(m4aRes.outputURL.lastPathComponent, "Запись\u{00A0}интервью_audio.m4a")
+        let m4aMeta = try await FFprobeService.probe(url: m4aRes.outputURL, ffprobeURL: binaries.ffprobeURL, allowAudioOnly: true)
+        try expect(m4aMeta.hasAudio && m4aMeta.videoCodec == nil, "Expected audio-only M4A")
+        try expectEqual(m4aMeta.audioCodec, "aac")
+
+        // Silent video must fail gracefully with SlimVidError.noAudioStream
+        let silentURL = tempDir.appendingPathComponent("Без звука.mov")
+        try generateTestVideo(
+            ffmpegURL: binaries.ffmpegURL,
+            outputURL: silentURL,
+            width: 640,
+            height: 360,
+            fps: 30,
+            durationSeconds: 1,
+            withAudio: false,
+            highBitrateSource: false
+        )
+        let silentMeta = try await FFprobeService.probe(url: silentURL, ffprobeURL: binaries.ffprobeURL)
+        do {
+            _ = try await runner.compress(
+                jobID: UUID(),
+                inputURL: silentURL,
+                metadata: silentMeta,
+                preset: .audioMP3,
+                binaries: binaries,
+                moveOriginalToTrash: false,
+                onProgress: { _ in }
+            )
+            throw TestFailure(description: "Expected SlimVidError.noAudioStream for silent video")
+        } catch SlimVidError.noAudioStream {
+            // Expected!
+        }
+
+        print("   Extracted MP3 (\(SlimVidFormatters.fileSize(mp3Res.compressedSizeBytes)), \(mp3Meta.summaryLine)) & M4A (\(SlimVidFormatters.fileSize(m4aRes.compressedSizeBytes)), \(m4aMeta.summaryLine)) + verified silent guard")
     }
 }

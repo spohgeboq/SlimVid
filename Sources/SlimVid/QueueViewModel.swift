@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import SlimVidCore
+import SlimVidHUD
 import UniformTypeIdentifiers
 
 enum JobState: Equatable {
@@ -415,12 +416,35 @@ final class QueueViewModel {
             pb.writeObjects(batchCompletedOutputURLs.map { $0 as NSURL })
         }
         if batchCompletedCount > 0 {
-            NotificationService.shared.notifyBatchFinished(
-                completedCount: batchCompletedCount,
-                failedCount: batchFailedCount,
-                totalOriginalBytes: batchOriginalBytes,
-                totalCompressedBytes: batchCompressedBytes,
-                singleFileName: batchLastCompletedName
+            let fromStr = SlimVidFormatters.fileSize(batchOriginalBytes)
+            let toStr = SlimVidFormatters.fileSize(batchCompressedBytes)
+            let pct: Int = {
+                guard batchOriginalBytes > 0 else { return 0 }
+                let ratio = Double(batchOriginalBytes - batchCompressedBytes) / Double(batchOriginalBytes)
+                return Int((ratio * 100.0).rounded())
+            }()
+            let changeBadge = pct > 0 ? "−\(pct)%" : (pct < 0 ? "+\(abs(pct))%" : "0%")
+
+            let headline: String
+            let subtitle: String
+            if batchCompletedCount == 1 {
+                headline = "\(fromStr) → \(toStr)"
+                subtitle = batchLastCompletedName ?? "Готово"
+            } else {
+                let saved = max(0, batchOriginalBytes - batchCompressedBytes)
+                headline = "\(batchCompletedCount) файлов: \(fromStr) → \(toStr)"
+                subtitle = saved > 0 ? "Сэкономлено \(SlimVidFormatters.fileSize(saved))" : "Очередь завершена"
+            }
+
+            FloatingPillHUD.shared.show(
+                FloatingPillPayload(
+                    headline: headline,
+                    badgeText: changeBadge,
+                    badgeIsPositive: pct > 0,
+                    subtitle: subtitle,
+                    copiedToClipboard: autoCopyToClipboard,
+                    fileURLs: batchCompletedOutputURLs
+                )
             )
         }
     }

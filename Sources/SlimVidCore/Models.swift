@@ -4,8 +4,29 @@ public enum CompressionPreset: String, CaseIterable, Identifiable, Sendable, Cod
     case balanced
     case maxQuality
     case webLightweight
+    case audioMP3
+    case audioM4A
 
     public var id: String { rawValue }
+
+    public var isAudioOnly: Bool {
+        self == .audioMP3 || self == .audioM4A
+    }
+
+    public var outputExtension: String {
+        switch self {
+        case .balanced, .maxQuality, .webLightweight: return "mp4"
+        case .audioMP3: return "mp3"
+        case .audioM4A: return "m4a"
+        }
+    }
+
+    public var outputSuffix: String {
+        switch self {
+        case .balanced, .maxQuality, .webLightweight: return "_compressed"
+        case .audioMP3, .audioM4A: return "_audio"
+        }
+    }
 
     public var title: String {
         switch self {
@@ -15,6 +36,10 @@ public enum CompressionPreset: String, CaseIterable, Identifiable, Sendable, Cod
             return "Макс. качество"
         case .webLightweight:
             return "Суперлёгкое"
+        case .audioMP3:
+            return "Звук MP3"
+        case .audioM4A:
+            return "Звук M4A"
         }
     }
 
@@ -26,6 +51,10 @@ public enum CompressionPreset: String, CaseIterable, Identifiable, Sendable, Cod
             return "Родное разрешение и FPS · CRF 20 · максимум деталей"
         case .webLightweight:
             return "До 1920px · макс. 30 fps · CRF 25 · Web / Telegram"
+        case .audioMP3:
+            return "Только звук · MP3 192 kbps · универсальный формат"
+        case .audioM4A:
+            return "Только звук · M4A (AAC 192k) · нативный формат Apple"
         }
     }
 
@@ -37,6 +66,10 @@ public enum CompressionPreset: String, CaseIterable, Identifiable, Sendable, Cod
             return "Макс. качество"
         case .webLightweight:
             return "Web / TG"
+        case .audioMP3:
+            return "MP3"
+        case .audioM4A:
+            return "M4A"
         }
     }
 
@@ -45,19 +78,20 @@ public enum CompressionPreset: String, CaseIterable, Identifiable, Sendable, Cod
         case .balanced: return 24
         case .maxQuality: return 20
         case .webLightweight: return 25
+        case .audioMP3, .audioM4A: return 0
         }
     }
 
     public var maxWidth: Int? {
         switch self {
-        case .balanced, .maxQuality: return nil
+        case .balanced, .maxQuality, .audioMP3, .audioM4A: return nil
         case .webLightweight: return 1920
         }
     }
 
     public var maxFrameRate: Int? {
         switch self {
-        case .balanced, .maxQuality: return nil
+        case .balanced, .maxQuality, .audioMP3, .audioM4A: return nil
         case .webLightweight: return 30
         }
     }
@@ -166,6 +200,13 @@ public struct VideoMetadata: Sendable, Equatable {
 
     public var summaryLine: String {
         var parts: [String] = []
+        if displayWidth == 0 && displayHeight == 0 && hasAudio {
+            parts.append(audioCodec?.uppercased() ?? "Аудио")
+            if let duration = durationSeconds, duration > 0 {
+                parts.append(SlimVidFormatters.duration(duration))
+            }
+            return parts.joined(separator: " · ")
+        }
         if displayWidth > 0 && displayHeight > 0 {
             parts.append("\(displayWidth)×\(displayHeight)")
         }
@@ -264,6 +305,7 @@ public enum SlimVidError: Error, LocalizedError, Sendable {
     case binariesNotFound(searchedPaths: [String])
     case invalidInputFile(String)
     case noVideoStream(String)
+    case noAudioStream(String)
     case ffprobeFailed(code: Int32, stderr: String)
     case ffmpegFailed(code: Int32, stderr: String)
     case outputFileMissing
@@ -277,6 +319,8 @@ public enum SlimVidError: Error, LocalizedError, Sendable {
             return "Файл «\(name)» недоступен или не является поддерживаемым видео."
         case .noVideoStream(let name):
             return "В файле «\(name)» не найдена видеодорожка."
+        case .noAudioStream(let name):
+            return "В файле «\(name)» нет аудиодорожки — невозможно извлечь звук."
         case .ffprobeFailed(let code, let stderr):
             let tail = Self.cleanTail(stderr)
             return tail.isEmpty ? "Ошибка анализа видео (ffprobe код \(code))." : "Ошибка анализа видео: \(tail)"

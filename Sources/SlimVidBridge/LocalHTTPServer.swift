@@ -434,9 +434,16 @@ final class LocalHTTPServer: @unchecked Sendable {
         let length = endByte - startByte + 1
         let statusLine = isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
         let encodedName = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video_compressed.mp4"
+        let contentType: String = {
+            switch url.pathExtension.lowercased() {
+            case "mp3": return "audio/mpeg"
+            case "m4a": return "audio/mp4"
+            default: return "video/mp4"
+            }
+        }()
 
         var header = statusLine
-        header += "Content-Type: video/mp4\r\n"
+        header += "Content-Type: \(contentType)\r\n"
         header += "Content-Length: \(length)\r\n"
         header += "Accept-Ranges: bytes\r\n"
         header += "X-Total-Size: \(totalSize)\r\n"

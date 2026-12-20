@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SlimVidCore
+import SlimVidHUD
 
 struct BridgeJobDTO: Codable, Sendable {
     let id: String
@@ -60,6 +61,8 @@ struct DownloadRequestDTO: Decodable, Sendable {
     let directVideoUrls: [String]?
     let autoCompress: Bool?
     let preset: String?
+    let startTime: String?
+    let endTime: String?
 }
 
 struct CompressDownloadedRequestDTO: Decodable, Sendable {
@@ -195,6 +198,9 @@ private final class BridgeJobRecord: @unchecked Sendable {
     let referer: String?
     let pageTitle: String?
     let directVideoURLs: [String]
+    let startTime: String?
+    let endTime: String?
+    let sectionDisplayRange: String?
     let autoCompressAfterDownload: Bool
     let saveToDownloads: Bool
     let saveBesideInput: Bool
@@ -228,6 +234,9 @@ private final class BridgeJobRecord: @unchecked Sendable {
         referer: String? = nil,
         pageTitle: String? = nil,
         directVideoURLs: [String] = [],
+        startTime: String? = nil,
+        endTime: String? = nil,
+        sectionDisplayRange: String? = nil,
         autoCompressAfterDownload: Bool = false
     ) {
         self.id = id
@@ -241,6 +250,9 @@ private final class BridgeJobRecord: @unchecked Sendable {
         self.referer = referer
         self.pageTitle = pageTitle
         self.directVideoURLs = directVideoURLs
+        self.startTime = startTime
+        self.endTime = endTime
+        self.sectionDisplayRange = sectionDisplayRange
         self.autoCompressAfterDownload = autoCompressAfterDownload
         self.createdAt = Date().timeIntervalSince1970
     }
@@ -268,6 +280,7 @@ private final class BridgeJobRecord: @unchecked Sendable {
         let origSize = result?.originalSizeBytes ?? downloadedSizeBytes ?? metadata?.fileSizeBytes
         let outputURL = activeFileURL
         let canCompressNow = (status == "downloaded")
+            && !preset.isAudioOnly
             && (downloadedFileURL.map { FileManager.default.fileExists(atPath: $0.path(percentEncoded: false)) } ?? false)
 
         return BridgeJobDTO(
@@ -426,7 +439,7 @@ final class BridgeState: @unchecked Sendable {
             let activeCount = jobs.filter { Self.isActiveStatus($0.status) }.count
             return BridgeHealthDTO(
                 ok: true,
-                version: "1.2.0",
+                version: "1.3.0",
                 ffmpegReady: binaries != nil,
                 ffmpegVersion: ffmpegVersion,
                 ffmpegPath: binaries?.ffmpegURL.path(percentEncoded: false),
@@ -568,6 +581,9 @@ final class BridgeState: @unchecked Sendable {
             throw SlimVidError.binariesNotFound(searchedPaths: FFmpegLocator.defaultCandidateDirectories)
         }
 
+        // Validate timecode syntax early so bad ranges fail immediately with a clear error message.
+        let parsedSection = try WebDownloader.parseTimecodeSection(start: request.startTime, end: request.endTime)
+
         let preset = CompressionPreset(rawValue: request.preset ?? "") ?? .balanced
         let displayTitle = WebDownloader.sanitizeTitle(request.pageTitle ?? URL(string: request.url)?.host ?? "Видео с сайта")
         let jobID = UUID()
@@ -583,6 +599,9 @@ final class BridgeState: @unchecked Sendable {
             referer: request.referer,
             pageTitle: request.pageTitle,
             directVideoURLs: request.directVideoUrls ?? [],
+            startTime: request.startTime,
+            endTime: request.endTime,
+            sectionDisplayRange: parsedSection?.displayRange,
             autoCompressAfterDownload: request.autoCompress ?? false
         )
 
@@ -778,7 +797,12 @@ final class BridgeState: @unchecked Sendable {
         let referer = record.referer
         let pageTitle = record.pageTitle
         let directURLs = record.directVideoURLs
-        let autoCompress = record.autoCompressAfterDownload
+        let startTime = record.startTime
+        let endTime = record.endTime
+        let sectionDisplayRange = record.sectionDisplayRange
+        let preset = lock.withLock { record.preset }
+        let audioOnlyFormat: String? = preset.isAudioOnly ? preset.outputExtension : nil
+        let autoCompress = record.autoCompressAfterDownload && !preset.isAudioOnly
         let stagingDir = downloadsStagingDirectory.appendingPathComponent(jobID.uuidString, isDirectory: true)
 
         let task = Task { [weak self] in
@@ -791,7 +815,10 @@ final class BridgeState: @unchecked Sendable {
                     pageTitle: pageTitle,
                     directVideoURLs: directURLs,
                     stagingDirectory: stagingDir,
-                    binaries: binaries
+                    binaries: binaries,
+                    startTime: startTime,
+                    endTime: endTime,
+                    audioOnlyFormat: audioOnlyFormat
                 ) { [weak self] prog in
                     guard let self else { return }
                     let dto: BridgeJobDTO? = self.lock.withLock {
@@ -834,7 +861,11 @@ final class BridgeState: @unchecked Sendable {
                     let finalURL = try self.moveDownloadedFileSafely(from: dlOutput.fileURL, toDirectory: self.outputDirectory)
                     try? FileManager.default.removeItem(at: stagingDir)
 
-                    let probedMeta = try? await FFprobeService.probe(url: finalURL, ffprobeURL: binaries.ffprobeURL)
+                    let probedMeta = try? await FFprobeService.probe(
+                        url: finalURL,
+                        ffprobeURL: binaries.ffprobeURL,
+                        allowAudioOnly: preset.isAudioOnly
+                    )
                     let shouldAutoCopy = self.lock.withLock { self.autoCopyToClipboard }
                     let didAutoCopy = shouldAutoCopy ? MacOSActions.copyFileToPasteboard(url: finalURL) : false
 
@@ -851,6 +882,22 @@ final class BridgeState: @unchecked Sendable {
                         return record.toDTO()
                     }
                     self.broadcastJob(dto)
+
+                    let sizeText = SlimVidFormatters.fileSize(dlOutput.fileSizeBytes)
+                    let pillHeadline = preset.isAudioOnly
+                        ? "\(preset.shortBadge) · \(sizeText)"
+                        : "Скачано · \(sizeText)"
+                    let pillBadge = sectionDisplayRange ?? (preset.isAudioOnly ? "Звук" : "MP4")
+                    self.presentFloatingPill(
+                        FloatingPillPayload(
+                            headline: pillHeadline,
+                            badgeText: pillBadge,
+                            badgeIsPositive: true,
+                            subtitle: finalURL.lastPathComponent,
+                            copiedToClipboard: didAutoCopy,
+                            fileURLs: [finalURL]
+                        )
+                    )
                     self.scheduleNextJobs()
                 }
             } catch SlimVidError.cancelled {
@@ -948,6 +995,23 @@ final class BridgeState: @unchecked Sendable {
             }
             if let doneDTO {
                 broadcastJob(doneDTO)
+                if kind != "intercept" {
+                    let fromStr = SlimVidFormatters.fileSize(result.originalSizeBytes)
+                    let toStr = SlimVidFormatters.fileSize(result.compressedSizeBytes)
+                    let badge = preset.isAudioOnly
+                        ? "\(preset.shortBadge) \(result.formattedChangeBadge)"
+                        : result.formattedChangeBadge
+                    presentFloatingPill(
+                        FloatingPillPayload(
+                            headline: "\(fromStr) → \(toStr)",
+                            badgeText: badge,
+                            badgeIsPositive: result.reductionPercentage > 0 || preset.isAudioOnly,
+                            subtitle: result.outputURL.lastPathComponent,
+                            copiedToClipboard: didAutoCopy,
+                            fileURLs: [result.outputURL]
+                        )
+                    )
+                }
             }
             scheduleNextJobs()
         } catch SlimVidError.cancelled {
@@ -996,6 +1060,12 @@ final class BridgeState: @unchecked Sendable {
         }
         broadcastJob(dto)
         scheduleNextJobs()
+    }
+
+    private func presentFloatingPill(_ payload: FloatingPillPayload) {
+        Task { @MainActor in
+            FloatingPillHUD.shared.show(payload)
+        }
     }
 
     private func broadcastJob(_ dto: BridgeJobDTO) {

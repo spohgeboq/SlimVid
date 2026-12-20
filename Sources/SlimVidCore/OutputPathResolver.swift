@@ -8,12 +8,14 @@ public final class OutputPathResolver: @unchecked Sendable {
 
     public init() {}
 
-    /// Computes a unique output URL (`<stem>_compressed.mp4`, `_compressed_2.mp4`, ...)
+    /// Computes a unique output URL (`<stem><suffix>.<ext>`, `<stem><suffix>_2.<ext>`, ...)
     /// in `outputDirectory` (defaulting to the input file's directory) and optionally reserves it.
     public func resolveUniqueOutputURL(
         for inputURL: URL,
         outputDirectory: URL? = nil,
         outputStem: String? = nil,
+        suffix: String = "_compressed",
+        fileExtension: String = "mp4",
         reserve: Bool = true,
         fileManager: FileManager = .default
     ) -> URL {
@@ -28,9 +30,9 @@ public final class OutputPathResolver: @unchecked Sendable {
         while true {
             let fileName: String
             if attempt == 1 {
-                fileName = "\(stem)_compressed.mp4"
+                fileName = "\(stem)\(suffix).\(fileExtension)"
             } else {
-                fileName = "\(stem)_compressed_\(attempt).mp4"
+                fileName = "\(stem)\(suffix)_\(attempt).\(fileExtension)"
             }
             let candidate = directory.appendingPathComponent(fileName, isDirectory: false)
             let candidatePath = candidate.standardizedFileURL.path
@@ -55,16 +57,17 @@ public final class OutputPathResolver: @unchecked Sendable {
         reservedPaths.remove(url.standardizedFileURL.path)
     }
 
-    /// Creates a hidden temporary `.mp4` path in the target directory so final rename is atomic
+    /// Creates a hidden temporary file path in the target directory so final rename is atomic
     /// on the same filesystem and Finder never exposes half-written output files.
     public func makeTemporaryOutputURL(
         for inputURL: URL,
         outputDirectory: URL? = nil,
+        fileExtension: String = "mp4",
         jobID: UUID
     ) -> URL {
         let directory = outputDirectory ?? inputURL.deletingLastPathComponent()
         let shortID = jobID.uuidString.prefix(8).lowercased()
-        return directory.appendingPathComponent(".slimvid_tmp_\(shortID).mp4", isDirectory: false)
+        return directory.appendingPathComponent(".slimvid_tmp_\(shortID).\(fileExtension)", isDirectory: false)
     }
 
     /// Atomically moves `temporaryURL` into a guaranteed non-overwriting final destination URL.
@@ -74,6 +77,8 @@ public final class OutputPathResolver: @unchecked Sendable {
         inputURL: URL,
         outputDirectory: URL? = nil,
         outputStem: String? = nil,
+        suffix: String = "_compressed",
+        fileExtension: String = "mp4",
         fileManager: FileManager = .default
     ) throws -> URL {
         lock.lock()
@@ -86,16 +91,15 @@ public final class OutputPathResolver: @unchecked Sendable {
         if !fileManager.fileExists(atPath: preferredPath) && preferredPath != inputPath {
             finalURL = preferredDestination
         } else {
-            // Re-resolve if another external process created a file with the same name mid-encode.
             let directory = outputDirectory ?? inputURL.deletingLastPathComponent()
             let stem = outputStem ?? inputURL.deletingPathExtension().lastPathComponent
             var attempt = 2
-            var resolved = directory.appendingPathComponent("\(stem)_compressed_\(attempt).mp4", isDirectory: false)
+            var resolved = directory.appendingPathComponent("\(stem)\(suffix)_\(attempt).\(fileExtension)", isDirectory: false)
             while fileManager.fileExists(atPath: resolved.standardizedFileURL.path)
                     || resolved.standardizedFileURL.path == inputPath
                     || reservedPaths.contains(resolved.standardizedFileURL.path) {
                 attempt += 1
-                resolved = directory.appendingPathComponent("\(stem)_compressed_\(attempt).mp4", isDirectory: false)
+                resolved = directory.appendingPathComponent("\(stem)\(suffix)_\(attempt).\(fileExtension)", isDirectory: false)
             }
             finalURL = resolved
         }

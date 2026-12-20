@@ -83,6 +83,16 @@ async function setupExtension() {
         title: "SlimVid: Скачать и сразу сжать",
         contexts: ["page", "link", "video"]
       });
+      chrome.contextMenus.create({
+        id: "slimvid-download-mp3",
+        title: "SlimVid: Вытащить звук (MP3)",
+        contexts: ["page", "link", "video"]
+      });
+      chrome.contextMenus.create({
+        id: "slimvid-download-m4a",
+        title: "SlimVid: Вытащить звук (M4A)",
+        contexts: ["page", "link", "video"]
+      });
     });
   }
   syncAutoCopySettingToBridge();
@@ -232,6 +242,9 @@ async function startDownloadFromTab(providedTab, opts = {}) {
     : Boolean(settings.autoCompressAfterDownload);
 
   const preset = opts.preset || settings.selectedPreset || "balanced";
+  const startTime = typeof opts.startTime === "string" && opts.startTime.trim() ? opts.startTime.trim() : null;
+  const endTime = typeof opts.endTime === "string" && opts.endTime.trim() ? opts.endTime.trim() : null;
+  const isAudioMode = preset === "audioMP3" || preset === "audioM4A";
   const directVideoUrls = explicitUrl ? [] : await collectDirectVideoUrlsFromTab(webTab?.id);
 
   // When pasting an explicit URL manually, don't pass the SlimVid tab title as the video title.
@@ -245,9 +258,12 @@ async function startDownloadFromTab(providedTab, opts = {}) {
       job: {
         id: "pending",
         fileName: pageTitle || new URL(targetUrl).hostname,
+        preset,
         status: "downloading",
         fraction: 0,
-        statusDetail: autoCompress ? "Подготовка к скачиванию и сжатию…" : "Поиск видео на странице…"
+        statusDetail: isAudioMode
+          ? `Извлечение звука (${preset === "audioM4A" ? "M4A" : "MP3"})…`
+          : (autoCompress ? "Подготовка к скачиванию и сжатию…" : "Поиск видео на странице…")
       }
     });
   }
@@ -262,7 +278,9 @@ async function startDownloadFromTab(providedTab, opts = {}) {
         pageTitle,
         directVideoUrls,
         autoCompress,
-        preset
+        preset,
+        startTime,
+        endTime
       })
     });
 
@@ -310,20 +328,8 @@ async function watchJobWithInPageUpdates(jobId, tabId, showInPageCard) {
         sendTabMessageSafe(tabId, { type: "SLIMVID_DOWNLOAD_UPDATE", job });
       }
 
-      if (job.status === "downloaded") {
-        const size = job.originalSizeText ? ` (${job.originalSizeText})` : "";
-        const copiedNote = job.autoCopied ? " · уже в буфере (⌘V)" : "";
-        showNotification(
-          "Видео скачано",
-          `${job.outputFileName || job.fileName}${size}${copiedNote}`
-        );
-        return;
-      }
-
-      if (job.status === "completed") {
-        const copiedNote = job.autoCopied ? " · уже в буфере (⌘V)" : "";
-        const msg = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})${copiedNote}`;
-        showNotification(`Скачано и сжато: ${job.outputFileName || job.fileName}`, msg);
+      if (job.status === "downloaded" || job.status === "completed") {
+        // Native macOS Floating Pill HUD (SlimVidBridge) + in-page card handle completion cleanly without double notification spam.
         return;
       }
 
@@ -399,6 +405,24 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       showInPageCard: true,
       feedbackTabId: tab?.id
     });
+  } else if (info.menuItemId === "slimvid-download-mp3") {
+    await startDownloadFromTab(tab, {
+      explicitUrl,
+      preset: "audioMP3",
+      forceAutoCompress: false,
+      watchInBackground: true,
+      showInPageCard: true,
+      feedbackTabId: tab?.id
+    });
+  } else if (info.menuItemId === "slimvid-download-m4a") {
+    await startDownloadFromTab(tab, {
+      explicitUrl,
+      preset: "audioM4A",
+      forceAutoCompress: false,
+      watchInBackground: true,
+      showInPageCard: true,
+      feedbackTabId: tab?.id
+    });
   }
 });
 
@@ -432,6 +456,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         explicitUrl: msg.url || "",
         forceAutoCompress: msg.autoCompress,
         preset: msg.preset,
+        startTime: msg.startTime || null,
+        endTime: msg.endTime || null,
         watchInBackground: false,
         showInPageCard: false
       });
@@ -547,7 +573,11 @@ chrome.runtime.onConnect.addListener((port) => {
     try {
       if (msg.type === "START") {
         const settings = await getSettings();
-        const preset = msg.preset || settings.selectedPreset || "balanced";
+        let preset = msg.preset || settings.selectedPreset || "balanced";
+        // Never silently turn an uploaded video into audio-only when intercepting a website upload (Telegram/Notion/Gmail).
+        if (preset === "audioMP3" || preset === "audioM4A") {
+          preset = "balanced";
+        }
         const resp = await bridgeFetch("/api/upload/init", {
           method: "POST",
           headers: {

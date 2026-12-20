@@ -64,7 +64,8 @@ public enum FFprobeService {
 
     public static func probe(
         url: URL,
-        ffprobeURL: URL
+        ffprobeURL: URL,
+        allowAudioOnly: Bool = false
     ) async throws -> VideoMetadata {
         let path = url.path(percentEncoded: false)
         guard FileManager.default.isReadableFile(atPath: path) else {
@@ -102,20 +103,43 @@ public enum FFprobeService {
         return try parseJSON(
             stdoutData,
             fileName: url.lastPathComponent,
-            fallbackFileSize: fileSizeBytes
+            fallbackFileSize: fileSizeBytes,
+            allowAudioOnly: allowAudioOnly
         )
     }
 
     internal static func parseJSON(
         _ data: Data,
         fileName: String,
-        fallbackFileSize: Int64
+        fallbackFileSize: Int64,
+        allowAudioOnly: Bool = false
     ) throws -> VideoMetadata {
         let decoded = try JSONDecoder().decode(ProbeOutput.self, from: data)
         let streams = decoded.streams ?? []
 
         let videoStreams = streams.filter { $0.codecType == "video" }
-        guard !videoStreams.isEmpty else {
+        let audioStreams = streams.filter { $0.codecType == "audio" }
+        let hasAudio = !audioStreams.isEmpty
+        let sizeBytes = decoded.format?.size.flatMap(Int64.init) ?? fallbackFileSize
+
+        if videoStreams.isEmpty {
+            if allowAudioOnly && hasAudio {
+                let duration = parseDuration(format: decoded.format, stream: audioStreams.first)
+                return VideoMetadata(
+                    durationSeconds: duration,
+                    width: 0,
+                    height: 0,
+                    displayWidth: 0,
+                    displayHeight: 0,
+                    frameRate: nil,
+                    hasAudio: true,
+                    videoStreamOrdinal: 0,
+                    videoCodec: nil,
+                    audioCodec: audioStreams.first?.codecName,
+                    color: ColorMetadata(),
+                    fileSizeBytes: sizeBytes > 0 ? sizeBytes : fallbackFileSize
+                )
+            }
             throw SlimVidError.noVideoStream(fileName)
         }
 
@@ -128,8 +152,6 @@ public enum FFprobeService {
         }
 
         let video = chosenPair.element
-        let audioStreams = streams.filter { $0.codecType == "audio" }
-        let hasAudio = !audioStreams.isEmpty
 
         let rawWidth = video.width ?? 0
         let rawHeight = video.height ?? 0
@@ -138,9 +160,8 @@ public enum FFprobeService {
         let displayWidth = isTransposed ? rawHeight : rawWidth
         let displayHeight = isTransposed ? rawWidth : rawHeight
 
-        let duration = parseDuration(format: decoded.format, video: video)
+        let duration = parseDuration(format: decoded.format, stream: video)
         let fps = parseFrameRate(video.avgFrameRate) ?? parseFrameRate(video.rFrameRate)
-        let sizeBytes = decoded.format?.size.flatMap(Int64.init) ?? fallbackFileSize
 
         let color = ColorMetadata(
             colorRange: normalizeTag(video.colorRange),
@@ -190,15 +211,15 @@ public enum FFprobeService {
         return 0
     }
 
-    private static func parseDuration(format: ProbeFormat?, video: ProbeStream) -> Double? {
+    private static func parseDuration(format: ProbeFormat?, stream: ProbeStream?) -> Double? {
         if let str = format?.duration, let value = Double(str), value.isFinite, value > 0 {
             return value
         }
-        if let str = video.duration, let value = Double(str), value.isFinite, value > 0 {
+        if let str = stream?.duration, let value = Double(str), value.isFinite, value > 0 {
             return value
         }
         // MKV / WebM often store duration in stream or format tags as HH:MM:SS.nnnnnnnnn
-        let candidateTags = [video.tags, format?.tags].compactMap { $0 }
+        let candidateTags = [stream?.tags, format?.tags].compactMap { $0 }
         for tags in candidateTags {
             for (key, value) in tags where key.uppercased().hasPrefix("DURATION") {
                 if let parsed = parseHMSDuration(value), parsed > 0 {

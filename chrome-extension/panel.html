@@ -30,11 +30,18 @@
 
       <div class="segmented" role="tablist" aria-label="Пресет сжатия">
         <button class="seg-btn active" data-preset="balanced" role="tab" aria-selected="true">Баланс</button>
-        <button class="seg-btn" data-preset="maxQuality" role="tab" aria-selected="false">Макс. качество</button>
-        <button class="seg-btn" data-preset="webLightweight" role="tab" aria-selected="false">Суперлёгкое</button>
+        <button class="seg-btn" data-preset="maxQuality" role="tab" aria-selected="false">Макс.</button>
+        <button class="seg-btn" data-preset="webLightweight" role="tab" aria-selected="false">Лёгкое</button>
+        <button class="seg-btn" data-preset="audio" role="tab" aria-selected="false">Звук</button>
       </div>
 
-      <p id="preset-subtitle" class="preset-subtitle">Родное разрешение и FPS · CRF 24 · как оригинал</p>
+      <div class="preset-meta-row">
+        <p id="preset-subtitle" class="preset-subtitle">Родное разрешение и FPS · CRF 24 · как оригинал</p>
+        <div id="audio-fmt-toggle" class="audio-fmt-toggle hidden" role="group" aria-label="Формат аудио">
+          <button type="button" class="audio-fmt-btn active" data-audio-preset="audioMP3">MP3</button>
+          <button type="button" class="audio-fmt-btn" data-audio-preset="audioM4A">M4A</button>
+        </div>
+      </div>
 
       <!-- Web Video Download Strip -->
       <div class="web-dl-box">
@@ -43,7 +50,7 @@
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
               <path d="M8 2.5V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            <span>С вкладки</span>
+            <span id="download-tab-label">С вкладки</span>
             <kbd class="kbd-inline">⌥⇧S</kbd>
           </button>
 
@@ -60,9 +67,36 @@
           </form>
         </div>
 
-        <label class="mini-check" title="Сразу сжимать скачанное видео выбранным пресетом (горячая клавиша ⌥⇧C всегда скачивает и сжимает)">
+        <div class="timecode-row" title="Скачать только нужный отрезок видео по таймкодам (yt-dlp --download-sections)">
+          <span class="time-label">Отрезок</span>
+          <input
+            id="time-start"
+            type="text"
+            class="time-input"
+            placeholder="00:00"
+            maxlength="10"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Начало отрезка"
+          />
+          <span class="time-sep">–</span>
+          <input
+            id="time-end"
+            type="text"
+            class="time-input"
+            placeholder="конец"
+            maxlength="10"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Конец отрезка"
+          />
+          <button id="time-clear-btn" type="button" class="time-clear hidden" title="Сбросить таймкоды" aria-label="Сбросить таймкоды">×</button>
+          <span id="time-hint" class="time-hint">необяз.</span>
+        </div>
+
+        <label id="auto-compress-dl-row" class="mini-check" title="Сразу сжимать скачанное видео выбранным пресетом (горячая клавиша ⌥⇧C всегда скачивает и сжимает)">
           <input id="auto-compress-dl" type="checkbox" />
-          <span>Сжимать сразу после скачивания</span>
+          <span id="auto-compress-dl-label">Сжимать сразу после скачивания</span>
           <kbd class="kbd-muted">⌥⇧C</kbd>
         </label>
       </div>
@@ -86,12 +120,12 @@
       <section id="empty-state" class="empty-zone">
         <div class="empty-card">
           <img src="icons/icon128.png" alt="SlimVid" class="empty-brand-icon" />
-          <h1 class="empty-title">Перетащите видео сюда</h1>
-          <p class="empty-sub">MOV, MP4, M4V, MKV, WEBM · можно сразу пачкой</p>
+          <h1 id="empty-title" class="empty-title">Перетащите видео сюда</h1>
+          <p class="empty-sub">MOV, MP4, M4V, MKV, WEBM · видео и звук</p>
           <button id="pick-files-btn" class="btn btn-primary">Выбрать файлы…</button>
           <p class="empty-hint">
-            <strong>⌥⇧S</strong> скачать с сайта · <strong>⌥⇧C</strong> скачать и сжать.<br/>
-            Отправка видео в Telegram Web / Notion / Gmail сжимается на лету.
+            <strong>⌥⇧S</strong> скачать · <strong>⌥⇧C</strong> сжать · отрезок по таймкодам.<br/>
+            Отправка в Telegram / Notion сжимается на лету.
           </p>
         </div>
       </section>
@@ -149,7 +183,7 @@
             <path d="M12 7V15M12 15L8.5 11.5M12 15L15.5 11.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </div>
-        <div class="drop-overlay-title">Отпустите, чтобы сжать</div>
+        <div id="drop-overlay-title" class="drop-overlay-title">Отпустите, чтобы сжать</div>
         <div id="drop-overlay-preset" class="drop-overlay-sub">Пресет: Баланс · CRF 24</div>
       </div>
     </div>

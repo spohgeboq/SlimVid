@@ -42,27 +42,72 @@ struct ContentView: View {
 
     // MARK: - Header
 
+    private enum PresetTab: String, CaseIterable, Identifiable {
+        case balanced = "Баланс"
+        case maxQuality = "Макс. качество"
+        case webLightweight = "Суперлёгкое"
+        case audioOnly = "Только звук"
+        var id: String { rawValue }
+    }
+
+    private var selectedTabBinding: Binding<PresetTab> {
+        Binding(
+            get: {
+                switch viewModel.selectedPreset {
+                case .balanced: return .balanced
+                case .maxQuality: return .maxQuality
+                case .webLightweight: return .webLightweight
+                case .audioMP3, .audioM4A: return .audioOnly
+                }
+            },
+            set: { newTab in
+                switch newTab {
+                case .balanced: viewModel.selectedPreset = .balanced
+                case .maxQuality: viewModel.selectedPreset = .maxQuality
+                case .webLightweight: viewModel.selectedPreset = .webLightweight
+                case .audioOnly:
+                    if !viewModel.selectedPreset.isAudioOnly {
+                        viewModel.selectedPreset = .audioMP3
+                    }
+                }
+            }
+        )
+    }
+
     private var headerBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
-                Picker("Пресет", selection: $viewModel.selectedPreset) {
-                    ForEach(CompressionPreset.allCases) { preset in
-                        Text(preset.title).tag(preset)
+                Picker("Пресет", selection: selectedTabBinding) {
+                    ForEach(PresetTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 380)
+                .frame(maxWidth: 440)
 
                 Spacer(minLength: 8)
 
                 ffmpegStatusPill
             }
 
-            Text(viewModel.selectedPreset.subtitle)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 8) {
+                if viewModel.selectedPreset.isAudioOnly {
+                    Picker("Формат звука", selection: $viewModel.selectedPreset) {
+                        Text("MP3").tag(CompressionPreset.audioMP3)
+                        Text("M4A").tag(CompressionPreset.audioM4A)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 112)
+                }
+
+                Text(viewModel.selectedPreset.subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -349,7 +394,11 @@ struct ContentView: View {
                     .foregroundStyle(Color.accentColor)
                 Text("Отпустите, чтобы добавить в очередь")
                     .font(.system(size: 16, weight: .semibold))
-                Text("Пресет: \(viewModel.selectedPreset.title) · CRF \(viewModel.selectedPreset.crf)")
+                Text(
+                    viewModel.selectedPreset.isAudioOnly
+                        ? "Режим: \(viewModel.selectedPreset.title) · 192 kbps"
+                        : "Пресет: \(viewModel.selectedPreset.title) · CRF \(viewModel.selectedPreset.crf)"
+                )
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }

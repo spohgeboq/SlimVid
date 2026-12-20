@@ -154,7 +154,7 @@ struct JobRowView: View {
 
                 HStack(spacing: 6) {
                     if update.isFinalizing {
-                        Text("99% · Финализация MP4…")
+                        Text("99% · Финализация \(job.preset.outputExtension.uppercased())…")
                             .foregroundStyle(.secondary)
                     } else if job.metadata?.durationSeconds != nil {
                         let percent = Int((update.fraction * 100.0).rounded())

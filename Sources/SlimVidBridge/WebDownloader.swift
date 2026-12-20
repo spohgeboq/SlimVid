@@ -15,6 +15,14 @@ struct DownloadOutput: Sendable {
     let fileSizeBytes: Int64
 }
 
+struct TimecodeSection: Sendable, Equatable {
+    let ytDlpArg: String
+    let startSeconds: Double?
+    let endSeconds: Double?
+    let fileTag: String
+    let displayRange: String
+}
+
 final class WebDownloader: @unchecked Sendable {
     static let ytDlpCandidatePaths = [
         "/opt/homebrew/bin/yt-dlp",
@@ -66,12 +74,21 @@ final class WebDownloader: @unchecked Sendable {
         directVideoURLs: [String],
         stagingDirectory: URL,
         binaries: FFmpegBinaries,
+        startTime: String? = nil,
+        endTime: String? = nil,
+        audioOnlyFormat: String? = nil,
         onProgress: @escaping @Sendable (DownloadProgress) -> Void
     ) async throws -> DownloadOutput {
         if isCancelled(jobID: jobID) {
             clearCancelled(jobID: jobID)
             throw SlimVidError.cancelled
         }
+
+        let section = try Self.parseTimecodeSection(start: startTime, end: endTime)
+        let normalizedAudioFmt: String? = {
+            guard let fmt = audioOnlyFormat?.lowercased(), fmt == "mp3" || fmt == "m4a" else { return nil }
+            return fmt
+        }()
 
         let fm = FileManager.default
         try? fm.removeItem(at: stagingDirectory)
@@ -90,6 +107,8 @@ final class WebDownloader: @unchecked Sendable {
                     referer: referer ?? pageURL,
                     stagingDirectory: stagingDirectory,
                     ffmpegBinDir: binaries.ffmpegURL.deletingLastPathComponent(),
+                    section: section,
+                    audioOnlyFormat: normalizedAudioFmt,
                     onProgress: onProgress
                 )
             } catch SlimVidError.cancelled {
@@ -118,6 +137,8 @@ final class WebDownloader: @unchecked Sendable {
                         referer: referer ?? pageURL,
                         stagingDirectory: stagingDirectory,
                         ffmpegBinDir: binaries.ffmpegURL.deletingLastPathComponent(),
+                        section: section,
+                        audioOnlyFormat: normalizedAudioFmt,
                         onProgress: onProgress
                     )
                 } catch SlimVidError.cancelled {
@@ -135,6 +156,8 @@ final class WebDownloader: @unchecked Sendable {
                     referer: referer ?? pageURL,
                     fallbackTitle: pageTitle,
                     stagingDirectory: stagingDirectory,
+                    section: section,
+                    audioOnlyFormat: normalizedAudioFmt,
                     onProgress: onProgress
                 )
             } catch SlimVidError.cancelled {
@@ -197,6 +220,103 @@ final class WebDownloader: @unchecked Sendable {
         return scheme == "http" || scheme == "https"
     }
 
+    static func parseTimecodeSection(start rawStart: String?, end rawEnd: String?) throws -> TimecodeSection? {
+        let startTrimmed = (rawStart ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let endTrimmed = (rawEnd ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !startTrimmed.isEmpty || !endTrimmed.isEmpty else {
+            return nil
+        }
+
+        let startSec: Double? = startTrimmed.isEmpty ? nil : try parseSingleTimecode(startTrimmed)
+        let endSec: Double? = endTrimmed.isEmpty ? nil : try parseSingleTimecode(endTrimmed)
+
+        if let s = startSec, let e = endSec, e <= s {
+            throw NSError(
+                domain: "SlimVidTimecode",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "Конечный таймкод должен быть больше начального (например, 01:15 — 01:45)."]
+            )
+        }
+        if let e = endSec, e <= 0 {
+            throw NSError(
+                domain: "SlimVidTimecode",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "Конечный таймкод должен быть больше 00:00."]
+            )
+        }
+
+        // Starting from 00:00 with no end time equals the full video.
+        if (startSec ?? 0) == 0 && endSec == nil {
+            return nil
+        }
+
+        let startLabel = formatTimecode(startSec ?? 0)
+        let endLabel = endSec.map { formatTimecode($0) }
+        let ytDlpArg = "*\(startLabel)-\(endLabel ?? "inf")"
+        let fileTag = "\(startLabel.replacingOccurrences(of: ":", with: "."))-\((endLabel ?? "end").replacingOccurrences(of: ":", with: "."))"
+        let displayRange = "\(startLabel)–\(endLabel ?? "конец")"
+
+        return TimecodeSection(
+            ytDlpArg: ytDlpArg,
+            startSeconds: startSec,
+            endSeconds: endSec,
+            fileTag: fileTag,
+            displayRange: displayRange
+        )
+    }
+
+    private static func parseSingleTimecode(_ raw: String) throws -> Double {
+        let cleaned = raw
+            .replacingOccurrences(of: ",", with: ".")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 1 && parts.count <= 3,
+              parts.allSatisfy({ !$0.isEmpty }) else {
+            throw invalidTimecodeError()
+        }
+
+        let total: Double
+        switch parts.count {
+        case 1:
+            guard let s = Double(parts[0]), s.isFinite, s >= 0 else { throw invalidTimecodeError() }
+            total = s
+        case 2:
+            guard let m = Int(parts[0]), m >= 0,
+                  let s = Double(parts[1]), s.isFinite, s >= 0, s < 60 else { throw invalidTimecodeError() }
+            total = Double(m * 60) + s
+        case 3:
+            guard let h = Int(parts[0]), h >= 0,
+                  let m = Int(parts[1]), m >= 0, m < 60,
+                  let s = Double(parts[2]), s.isFinite, s >= 0, s < 60 else { throw invalidTimecodeError() }
+            total = Double(h * 3600 + m * 60) + s
+        default:
+            throw invalidTimecodeError()
+        }
+        return total
+    }
+
+    private static func formatTimecode(_ seconds: Double) -> String {
+        let clamped = max(0, seconds)
+        let whole = Int(clamped)
+        let frac = clamped - Double(whole)
+        let h = whole / 3600
+        let m = (whole % 3600) / 60
+        let s = whole % 60
+        let fracSuffix = frac >= 0.05 ? String(format: ".%d", Int((frac * 10).rounded()) % 10) : ""
+        if h > 0 {
+            return String(format: "%02d:%02d:%02d%@", h, m, s, fracSuffix)
+        }
+        return String(format: "%02d:%02d%@", m, s, fracSuffix)
+    }
+
+    private static func invalidTimecodeError() -> NSError {
+        NSError(
+            domain: "SlimVidTimecode",
+            code: 400,
+            userInfo: [NSLocalizedDescriptionKey: "Неверный формат таймкода. Используйте ММ:СС или ЧЧ:ММ:СС (например, 01:15)."]
+        )
+    }
+
     static func sanitizeTitle(_ raw: String?) -> String {
         var text = (raw ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,18 +345,49 @@ final class WebDownloader: @unchecked Sendable {
         referer: String?,
         stagingDirectory: URL,
         ffmpegBinDir: URL,
+        section: TimecodeSection?,
+        audioOnlyFormat: String?,
         onProgress: @escaping @Sendable (DownloadProgress) -> Void
     ) async throws -> DownloadOutput {
-        let outputTemplate = stagingDirectory.appendingPathComponent("%(title).110s.%(ext)s").path(percentEncoded: false)
+        let templateName: String
+        if let section {
+            templateName = "%(title).92s [\(section.fileTag)].%(ext)s"
+        } else {
+            templateName = "%(title).110s.%(ext)s"
+        }
+        let outputTemplate = stagingDirectory.appendingPathComponent(templateName).path(percentEncoded: false)
+
         var args: [String] = [
             "--no-playlist",
             "--no-color",
             "--newline",
             "--progress",
             "--progress-template", "download:SLIMVID_DL|%(progress._percent_str)s|%(progress._eta_str)s|%(progress._speed_str)s",
-            "--ffmpeg-location", ffmpegBinDir.path(percentEncoded: false),
-            "--merge-output-format", "mp4",
-            "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+            "--ffmpeg-location", ffmpegBinDir.path(percentEncoded: false)
+        ]
+
+        if let audioFmt = audioOnlyFormat {
+            args += [
+                "-f", "bestaudio/best",
+                "-x",
+                "--audio-format", audioFmt,
+                "--audio-quality", "192K"
+            ]
+        } else {
+            args += [
+                "--merge-output-format", "mp4",
+                "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+            ]
+        }
+
+        if let section {
+            args += [
+                "--download-sections", section.ytDlpArg,
+                "--force-keyframes-at-cuts"
+            ]
+        }
+
+        args += [
             "--output", outputTemplate,
             "--print", "after_move:SLIMVID_FILE:%(filepath)s"
         ]
@@ -245,6 +396,14 @@ final class WebDownloader: @unchecked Sendable {
         }
         args.append("--")
         args.append(targetURL)
+
+        if let section {
+            let modeLabel = audioOnlyFormat.map { "Вырезка \($0.uppercased()) (\(section.displayRange))…" }
+                ?? "Вырезка отрезка \(section.displayRange)…"
+            onProgress(DownloadProgress(fraction: 0.05, etaText: nil, speedText: nil, statusDetail: modeLabel))
+        } else if let audioFmt = audioOnlyFormat {
+            onProgress(DownloadProgress(fraction: 0.05, etaText: nil, speedText: nil, statusDetail: "Загрузка аудио (\(audioFmt.uppercased()))…"))
+        }
 
         let capturedFileBox = FinalPathBox()
 
@@ -278,9 +437,14 @@ final class WebDownloader: @unchecked Sendable {
                 if !path.isEmpty {
                     capturedFileBox.set(path)
                 }
+            } else if line.contains("[ExtractAudio]") {
+                let fmt = audioOnlyFormat?.uppercased() ?? "аудио"
+                onProgress(
+                    DownloadProgress(fraction: 0.94, etaText: nil, speedText: nil, statusDetail: "Конвертация в \(fmt)…")
+                )
             } else if line.contains("[Merger]") || line.contains("[Fixup") {
                 onProgress(
-                    DownloadProgress(fraction: 0.99, etaText: nil, speedText: nil, statusDetail: "Сборка MP4…")
+                    DownloadProgress(fraction: 0.99, etaText: nil, speedText: nil, statusDetail: "Сборка файла…")
                 )
             }
         }
@@ -335,10 +499,14 @@ final class WebDownloader: @unchecked Sendable {
         referer: String?,
         fallbackTitle: String?,
         stagingDirectory: URL,
+        section: TimecodeSection?,
+        audioOnlyFormat: String?,
         onProgress: @escaping @Sendable (DownloadProgress) -> Void
     ) async throws -> DownloadOutput {
         let title = Self.sanitizeTitle(fallbackTitle)
-        let outURL = stagingDirectory.appendingPathComponent("\(title).mp4")
+        let tag = section.map { " [\($0.fileTag)]" } ?? ""
+        let outExt = audioOnlyFormat ?? "mp4"
+        let outURL = stagingDirectory.appendingPathComponent("\(title)\(tag).\(outExt)")
 
         var args: [String] = [
             "-hide_banner", "-nostdin", "-y", "-v", "error",
@@ -347,14 +515,30 @@ final class WebDownloader: @unchecked Sendable {
         if let referer, Self.isHTTPURL(referer) {
             args += ["-headers", "Referer: \(referer)\r\n"]
         }
-        args += [
-            "-i", directURL,
-            "-c", "copy",
-            "-movflags", "+faststart",
-            outURL.path(percentEncoded: false)
-        ]
+        if let startSec = section?.startSeconds, startSec > 0 {
+            args += ["-ss", String(format: "%.3f", startSec)]
+        }
+        args += ["-i", directURL]
 
-        onProgress(DownloadProgress(fraction: 0.1, etaText: nil, speedText: nil, statusDetail: "Загрузка потока…"))
+        if let endSec = section?.endSeconds {
+            let duration = max(0.1, endSec - (section?.startSeconds ?? 0))
+            args += ["-t", String(format: "%.3f", duration)]
+        }
+
+        if audioOnlyFormat == "mp3" {
+            args += ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-f", "mp3"]
+        } else if audioOnlyFormat == "m4a" {
+            args += ["-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "ipod"]
+        } else if section != nil {
+            args += ["-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        } else {
+            args += ["-c", "copy", "-movflags", "+faststart"]
+        }
+
+        args.append(outURL.path(percentEncoded: false))
+
+        let statusText = section.map { "Вырезка отрезка \($0.displayRange)…" } ?? "Загрузка потока…"
+        onProgress(DownloadProgress(fraction: 0.1, etaText: nil, speedText: nil, statusDetail: statusText))
 
         let (exitCode, stderrText) = try await runProcess(
             jobID: jobID,
