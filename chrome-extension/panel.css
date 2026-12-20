@@ -418,6 +418,59 @@ body.mode-tab .app {
   margin-left: auto;
   font-size: 10.5px;
   color: var(--text-tertiary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.time-hint.is-active {
+  color: var(--green);
+  background: var(--green-soft);
+  font-weight: 600;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+}
+
+.time-hint.is-error {
+  color: var(--orange);
+  background: var(--orange-soft);
+  font-weight: 550;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+}
+
+.time-smart-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.smart-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 550;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  white-space: nowrap;
+}
+
+.smart-chip:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+
+.player-clock {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .mini-check input {

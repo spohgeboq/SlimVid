@@ -198,7 +198,8 @@ final class LocalHTTPServer: @unchecked Sendable {
 
         do {
             let dto = try state.enqueueWebDownload(request: payload)
-            fputs("[SlimVidBridge] POST /api/download -> 202 id=\(dto.id) url=\(payload.url) autoCompress=\(payload.autoCompress ?? false)\n", stderr)
+            let rangeLog = [payload.startTime, payload.endTime].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "-")
+            fputs("[SlimVidBridge] POST /api/download -> 202 id=\(dto.id) url=\(payload.url) preset=\(payload.preset ?? "balanced") section=\(rangeLog.isEmpty ? "full" : rangeLog) autoCompress=\(payload.autoCompress ?? false)\n", stderr)
             fflush(stderr)
             sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
         } catch {

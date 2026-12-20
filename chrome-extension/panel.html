@@ -67,14 +67,14 @@
           </form>
         </div>
 
-        <div class="timecode-row" title="Скачать только нужный отрезок видео по таймкодам (yt-dlp --download-sections)">
+        <div class="timecode-row" title="Оставьте пустым для полного видео. Понимает 01:15, 1.15, 1м 15с, +30с и диапазон 01:15-01:45. Сбрасывается после скачивания.">
           <span class="time-label">Отрезок</span>
           <input
             id="time-start"
             type="text"
             class="time-input"
             placeholder="00:00"
-            maxlength="10"
+            maxlength="24"
             autocomplete="off"
             spellcheck="false"
             aria-label="Начало отрезка"
@@ -85,13 +85,20 @@
             type="text"
             class="time-input"
             placeholder="конец"
-            maxlength="10"
+            maxlength="16"
             autocomplete="off"
             spellcheck="false"
             aria-label="Конец отрезка"
           />
-          <button id="time-clear-btn" type="button" class="time-clear hidden" title="Сбросить таймкоды" aria-label="Сбросить таймкоды">×</button>
-          <span id="time-hint" class="time-hint">необяз.</span>
+          <button id="time-clear-btn" type="button" class="time-clear hidden" title="Сбросить отрезок (скачать всё видео)" aria-label="Сбросить отрезок">×</button>
+          <span id="time-hint" class="time-hint">весь ролик</span>
+        </div>
+
+        <div id="time-smart-row" class="time-smart-row hidden">
+          <button id="smart-from-now" type="button" class="smart-chip" title="Поставить начало отрезка на текущую секунду в плеере">От 00:00</button>
+          <button id="smart-plus-30" type="button" class="smart-chip" title="Вырезать 30 секунд от текущей позиции (или добавить +30с к концу)">+30с</button>
+          <button id="smart-to-now" type="button" class="smart-chip" title="Поставить конец отрезка на текущую секунду в плеере">До 00:00</button>
+          <span id="player-clock" class="player-clock"></span>
         </div>
 
         <label id="auto-compress-dl-row" class="mini-check" title="Сразу сжимать скачанное видео выбранным пресетом (горячая клавиша ⌥⇧C всегда скачивает и сжимает)">

@@ -184,6 +184,92 @@ function showNotification(title, message) {
   });
 }
 
+function normalizeVideoIdentity(rawUrl) {
+  if (!isHttpUrl(rawUrl)) return "";
+  try {
+    const u = new URL(rawUrl);
+    if (u.hostname.includes("youtube.com") && u.searchParams.get("v")) {
+      return `yt:${u.searchParams.get("v")}`;
+    }
+    if (u.hostname === "youtu.be" && u.pathname.length > 1) {
+      return `yt:${u.pathname.slice(1).split("/")[0]}`;
+    }
+    return `${u.origin}${u.pathname}`;
+  } catch (_e) {
+    return rawUrl;
+  }
+}
+
+async function getPendingTimelineForUrl(targetUrl) {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(["pendingTimeline"], (res) => {
+      const tl = res?.pendingTimeline;
+      if (!tl || (!tl.start && !tl.end)) {
+        resolve(null);
+        return;
+      }
+      // Expire stale timelines after 30 minutes
+      if (tl.savedAt && Date.now() - tl.savedAt > 30 * 60 * 1000) {
+        chrome.storage.local.remove("pendingTimeline");
+        resolve(null);
+        return;
+      }
+      const savedId = normalizeVideoIdentity(tl.tabUrl || "");
+      const targetId = normalizeVideoIdentity(targetUrl || "");
+      if (savedId && targetId && savedId !== targetId) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        startTime: (tl.start || "").trim() || null,
+        endTime: (tl.end || "").trim() || null
+      });
+    });
+  });
+}
+
+async function clearPendingTimeline() {
+  return new Promise((resolve) => {
+    chrome.storage.local.remove("pendingTimeline", () => resolve());
+  });
+}
+
+async function getVideoStateFromTab(tabId) {
+  if (!tabId) return null;
+  try {
+    const resp = await chrome.tabs.sendMessage(tabId, { type: "SLIMVID_GET_VIDEO_STATE" });
+    if (resp && resp.ok) return resp;
+  } catch (_e) {}
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const videos = Array.from(document.querySelectorAll("video")).filter(
+          (v) => (isFinite(v.duration) && v.duration > 0) || v.currentTime > 0
+        );
+        if (videos.length === 0) return null;
+        videos.sort((a, b) => {
+          const ap = !a.paused && !a.ended ? 1 : 0;
+          const bp = !b.paused && !b.ended ? 1 : 0;
+          if (ap !== bp) return bp - ap;
+          return ((b.clientWidth || 0) * (b.clientHeight || 0)) - ((a.clientWidth || 0) * (a.clientHeight || 0));
+        });
+        const v = videos[0];
+        return {
+          ok: true,
+          currentTime: isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0,
+          duration: isFinite(v.duration) && v.duration > 0 ? v.duration : null,
+          paused: Boolean(v.paused)
+        };
+      }
+    });
+    return results?.[0]?.result || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
 // MARK: - Video Discovery via Content Script (works on all http/https pages without extra scripting host_permissions)
 
 async function collectDirectVideoUrlsFromTab(tabId) {
@@ -242,9 +328,20 @@ async function startDownloadFromTab(providedTab, opts = {}) {
     : Boolean(settings.autoCompressAfterDownload);
 
   const preset = opts.preset || settings.selectedPreset || "balanced";
-  const startTime = typeof opts.startTime === "string" && opts.startTime.trim() ? opts.startTime.trim() : null;
-  const endTime = typeof opts.endTime === "string" && opts.endTime.trim() ? opts.endTime.trim() : null;
+  let startTime = typeof opts.startTime === "string" && opts.startTime.trim() ? opts.startTime.trim() : null;
+  let endTime = typeof opts.endTime === "string" && opts.endTime.trim() ? opts.endTime.trim() : null;
+
+  // If triggered by hotkey (⌥⇧S / ⌥⇧C) or context menu, pick up any pending timeline set in the Popup for this video!
+  if (!startTime && !endTime && opts.usePendingTimeline !== false) {
+    const pending = await getPendingTimelineForUrl(targetUrl);
+    if (pending) {
+      startTime = pending.startTime;
+      endTime = pending.endTime;
+    }
+  }
+
   const isAudioMode = preset === "audioMP3" || preset === "audioM4A";
+  const hasTimeline = Boolean(startTime || endTime);
   const directVideoUrls = explicitUrl ? [] : await collectDirectVideoUrlsFromTab(webTab?.id);
 
   // When pasting an explicit URL manually, don't pass the SlimVid tab title as the video title.
@@ -253,6 +350,7 @@ async function startDownloadFromTab(providedTab, opts = {}) {
     : (webTab?.title || "");
 
   if (feedbackTabId && opts.showInPageCard) {
+    const rangeLabel = hasTimeline ? ` (${startTime || "00:00"}–${endTime || "конец"})` : "";
     sendTabMessageSafe(feedbackTabId, {
       type: "SLIMVID_DOWNLOAD_UPDATE",
       job: {
@@ -262,8 +360,8 @@ async function startDownloadFromTab(providedTab, opts = {}) {
         status: "downloading",
         fraction: 0,
         statusDetail: isAudioMode
-          ? `Извлечение звука (${preset === "audioM4A" ? "M4A" : "MP3"})…`
-          : (autoCompress ? "Подготовка к скачиванию и сжатию…" : "Поиск видео на странице…")
+          ? `Извлечение звука (${preset === "audioM4A" ? "M4A" : "MP3"})${rangeLabel}…`
+          : (autoCompress ? `Скачивание и сжатие${rangeLabel}…` : (hasTimeline ? `Вырезка отрезка${rangeLabel}…` : "Поиск видео на странице…"))
       }
     });
   }
@@ -296,6 +394,9 @@ async function startDownloadFromTab(providedTab, opts = {}) {
       showNotification("SlimVid — ошибка", errMsg);
       return { ok: false, error: errMsg };
     }
+
+    // One-shot timeline guarantee: always clear saved timeline right after starting a download so it NEVER leaks to the next video.
+    await clearPendingTimeline();
 
     if (opts.watchInBackground) {
       watchJobWithInPageUpdates(data.id, feedbackTabId, Boolean(opts.showInPageCard));
@@ -450,6 +551,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "GET_ACTIVE_VIDEO_STATE") {
+    (async () => {
+      const tab = await resolveActiveWebTab();
+      if (!tab || !isHttpUrl(tab.url)) {
+        sendResponse({ ok: false, tabUrl: null });
+        return;
+      }
+      const videoState = await getVideoStateFromTab(tab.id);
+      sendResponse(
+        videoState && videoState.ok
+          ? Object.assign({ tabUrl: tab.url }, videoState)
+          : { ok: false, tabUrl: tab.url }
+      );
+    })();
+    return true;
+  }
+
   if (msg.type === "DOWNLOAD_ACTIVE_TAB") {
     (async () => {
       const result = await startDownloadFromTab(null, {
@@ -458,6 +576,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         preset: msg.preset,
         startTime: msg.startTime || null,
         endTime: msg.endTime || null,
+        usePendingTimeline: false,
         watchInBackground: false,
         showInPageCard: false
       });

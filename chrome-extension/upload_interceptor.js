@@ -573,6 +573,30 @@
       return false;
     }
 
+    if (msg.type === "SLIMVID_GET_VIDEO_STATE") {
+      const videos = Array.from(document.querySelectorAll("video")).filter(
+        (v) => (isFinite(v.duration) && v.duration > 0) || v.currentTime > 0
+      );
+      if (videos.length === 0) {
+        sendResponse({ ok: false });
+        return true;
+      }
+      videos.sort((a, b) => {
+        const aPlaying = !a.paused && !a.ended ? 1 : 0;
+        const bPlaying = !b.paused && !b.ended ? 1 : 0;
+        if (aPlaying !== bPlaying) return bPlaying - aPlaying;
+        return ((b.clientWidth || 0) * (b.clientHeight || 0)) - ((a.clientWidth || 0) * (a.clientHeight || 0));
+      });
+      const v = videos[0];
+      sendResponse({
+        ok: true,
+        currentTime: isFinite(v.currentTime) ? Math.max(0, v.currentTime) : 0,
+        duration: isFinite(v.duration) && v.duration > 0 ? v.duration : null,
+        paused: Boolean(v.paused)
+      });
+      return true;
+    }
+
     if (msg.type === "SLIMVID_SCAN_VIDEOS") {
       const urls = [];
       const add = (u) => {

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "SlimVid — Сжатие и сохранение видео",
   "short_name": "SlimVid",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Локальное сжатие видео, вырезка отрезков по таймкодам, извлечение звука (MP3/M4A), автокопирование (⌘V) и автосжатие при отправке.",
   "permissions": [
     "notifications",

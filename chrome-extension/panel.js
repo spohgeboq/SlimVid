@@ -72,6 +72,11 @@
   const timeEndInput = document.getElementById("time-end");
   const timeClearBtn = document.getElementById("time-clear-btn");
   const timeHint = document.getElementById("time-hint");
+  const timeSmartRow = document.getElementById("time-smart-row");
+  const smartFromNowBtn = document.getElementById("smart-from-now");
+  const smartPlus30Btn = document.getElementById("smart-plus-30");
+  const smartToNowBtn = document.getElementById("smart-to-now");
+  const playerClockEl = document.getElementById("player-clock");
   const autoCompressDlRow = document.getElementById("auto-compress-dl-row");
   const autoCompressDlCheck = document.getElementById("auto-compress-dl");
   const autoCompressDlLabel = document.getElementById("auto-compress-dl-label");
@@ -106,6 +111,9 @@
   let autoCompressUploads = true;
   let excludedHosts = [];
   let activeTabHost = null;
+  let activeTabUrl = null;
+  let liveVideoState = null; // { currentTime, duration, paused, tabUrl }
+  let liveVideoPollTimer = null;
   const isTabMode = new URLSearchParams(window.location.search).get("mode") === "tab";
 
   let bridgeConnected = false;
@@ -170,6 +178,105 @@
           : [];
         updateSiteExcludePill();
       }
+      if (changes.pendingTimeline && !changes.pendingTimeline.newValue) {
+        // Cleared in background after a hotkey download — reset inputs right away!
+        if (timeStartInput.value || timeEndInput.value) {
+          timeStartInput.value = "";
+          timeEndInput.value = "";
+          updateTimecodeControls(false);
+        }
+      }
+    });
+  }
+
+  function normalizeVideoIdentity(rawUrl) {
+    if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) return "";
+    try {
+      const u = new URL(rawUrl);
+      if (u.hostname.includes("youtube.com") && u.searchParams.get("v")) {
+        return `yt:${u.searchParams.get("v")}`;
+      }
+      if (u.hostname === "youtu.be" && u.pathname.length > 1) {
+        return `yt:${u.pathname.slice(1).split("/")[0]}`;
+      }
+      return `${u.origin}${u.pathname}`;
+    } catch (_e) {
+      return rawUrl;
+    }
+  }
+
+  function restorePendingTimelineForTab(tabUrl) {
+    if (!chrome.storage || !chrome.storage.local) return;
+    chrome.storage.local.get(["pendingTimeline"], (res) => {
+      const tl = res?.pendingTimeline;
+      if (!tl || (!tl.start && !tl.end)) return;
+      if (tl.savedAt && Date.now() - tl.savedAt > 30 * 60 * 1000) {
+        chrome.storage.local.remove("pendingTimeline");
+        return;
+      }
+      const savedId = normalizeVideoIdentity(tl.tabUrl || "");
+      const currentId = normalizeVideoIdentity(tabUrl || "");
+      if (savedId && currentId && savedId !== currentId) {
+        // User switched to another video — do not leak previous video's timeline!
+        chrome.storage.local.remove("pendingTimeline");
+        timeStartInput.value = "";
+        timeEndInput.value = "";
+        updateTimecodeControls(false);
+        return;
+      }
+      if (!timeStartInput.value && !timeEndInput.value) {
+        timeStartInput.value = tl.start || "";
+        timeEndInput.value = tl.end || "";
+        updateTimecodeControls(false);
+      }
+    });
+  }
+
+  function persistPendingTimeline() {
+    if (!chrome.storage || !chrome.storage.local) return;
+    const start = timeStartInput.value.trim();
+    const end = timeEndInput.value.trim();
+    if (!start && !end) {
+      chrome.storage.local.remove("pendingTimeline");
+      return;
+    }
+    chrome.storage.local.set({
+      pendingTimeline: {
+        start,
+        end,
+        tabUrl: activeTabUrl || "",
+        savedAt: Date.now()
+      }
+    });
+  }
+
+  function clearTimeline(persist = true) {
+    timeStartInput.value = "";
+    timeEndInput.value = "";
+    if (persist && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.remove("pendingTimeline");
+    }
+    updateTimecodeControls(false);
+  }
+
+  function refreshActiveVideoState() {
+    if (!chrome.runtime || !chrome.runtime.sendMessage) return;
+    chrome.runtime.sendMessage({ type: "GET_ACTIVE_VIDEO_STATE" }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok) {
+        liveVideoState = null;
+        timeSmartRow.classList.add("hidden");
+        return;
+      }
+      liveVideoState = res;
+      const curStr = formatClockSeconds(res.currentTime || 0);
+      smartFromNowBtn.textContent = `От ${curStr}`;
+      smartToNowBtn.textContent = `До ${curStr}`;
+      if (res.duration && isFinite(res.duration)) {
+        playerClockEl.textContent = `${curStr} / ${formatClockSeconds(res.duration)}`;
+      } else {
+        playerClockEl.textContent = curStr;
+      }
+      timeSmartRow.classList.remove("hidden");
     });
   }
 
@@ -177,18 +284,29 @@
     if (!chrome.runtime || !chrome.runtime.sendMessage) return;
     chrome.runtime.sendMessage({ type: "GET_TARGET_WEB_TAB" }, (tab) => {
       const urlStr = tab?.url || "";
+      const prevId = normalizeVideoIdentity(activeTabUrl || "");
+      const nextId = normalizeVideoIdentity(urlStr);
       if (urlStr.startsWith("http://") || urlStr.startsWith("https://")) {
+        activeTabUrl = urlStr;
         try {
           activeTabHost = new URL(urlStr).hostname;
           downloadTabBtn.title = `Скачать видео с ${activeTabHost} (${tab.title || ""}) · ⌥⇧S`;
         } catch (_e) {
           activeTabHost = null;
         }
+        if (prevId && nextId && prevId !== nextId) {
+          // Video changed while popup/tab was open — reset timeline automatically!
+          clearTimeline(true);
+        } else {
+          restorePendingTimelineForTab(urlStr);
+        }
       } else {
         activeTabHost = null;
+        activeTabUrl = null;
         downloadTabBtn.title = "Скачать видео с текущей вкладки (⌥⇧S)";
       }
       updateSiteExcludePill();
+      refreshActiveVideoState();
     });
   }
 
@@ -234,7 +352,6 @@
     const info = PRESETS[key];
     presetSubtitle.textContent = info.subtitle;
     if (audioMode) {
-      downloadTabLabel.textContent = `Звук ${info.badge}`;
       autoCompressDlCheck.disabled = true;
       autoCompressDlRow.classList.add("is-disabled");
       autoCompressDlLabel.textContent = `Скачает сразу аудио (${info.badge})`;
@@ -242,7 +359,6 @@
       dropOverlayTitle.textContent = `Отпустите, чтобы извлечь ${info.badge}`;
       dropOverlayPreset.textContent = `Только звук · ${info.badge} 192 kbps`;
     } else {
-      downloadTabLabel.textContent = "С вкладки";
       autoCompressDlCheck.disabled = false;
       autoCompressDlRow.classList.remove("is-disabled");
       autoCompressDlLabel.textContent = "Сжимать сразу после скачивания";
@@ -251,22 +367,227 @@
       dropOverlayPreset.textContent = `Пресет: ${info.title} · CRF ${info.crf}`;
     }
 
+    updateDownloadButtonLabel();
+
     if (persist && chrome.storage && chrome.storage.local) {
       chrome.storage.local.set({ selectedPreset: key });
     }
     render();
   }
 
-  function updateTimecodeControls() {
-    const hasValues = Boolean(timeStartInput.value.trim() || timeEndInput.value.trim());
-    timeClearBtn.classList.toggle("hidden", !hasValues);
-    timeHint.classList.toggle("hidden", hasValues);
+  // MARK: - Smart Natural-Language Timecode Parser
+
+  function formatClockSeconds(seconds) {
+    const whole = Math.max(0, Math.floor(seconds));
+    const h = Math.floor(whole / 3600);
+    const m = Math.floor((whole % 3600) / 60);
+    const s = whole % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
   }
 
-  function isValidTimecodeFormat(raw) {
-    const trimmed = raw.trim();
-    if (!trimmed) return true;
-    return /^(\d+(?:[.,]\d+)?|\d+:[0-5]?\d(?:[.,]\d+)?|\d+:[0-5]?\d:[0-5]?\d(?:[.,]\d+)?)$/.test(trimmed);
+  function formatShortDuration(seconds) {
+    const whole = Math.max(1, Math.round(seconds));
+    if (whole < 60) return `${whole} сек`;
+    const m = Math.floor(whole / 60);
+    const s = whole % 60;
+    if (m < 60) return s === 0 ? `${m} мин` : `${m}м ${s}с`;
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return rm === 0 ? `${h}ч` : `${h}ч ${rm}м`;
+  }
+
+  function splitSmartRange(raw) {
+    let text = (raw || "").trim();
+    if (!text) return null;
+    text = text.replace(/^(?:от|с|from)\s+/i, "").trim();
+    const match = text.match(/^(.+?)\s*(?:–|—|-|\s+до\s+|\s+по\s+|\s+to\s+)\s*(.+)$/i);
+    if (!match) return null;
+    const left = match[1].trim();
+    const right = match[2].trim();
+    if (!left || !right) return null;
+    return [left, right];
+  }
+
+  function parseSingleSmartTimecode(raw) {
+    const trimmed = (raw || "").trim().toLowerCase();
+    if (!trimmed) return null;
+
+    // 1) Units: "1ч 2м 30с", "1м 15с", "1m15s", "45с", "2м"
+    if (/[чмcсhms]/.test(trimmed)) {
+      const re = /(\d+(?:[.,]\d+)?)\s*(ч|h|час\w*|м|m|мин\w*|с|c|s|сек\w*)/g;
+      let total = 0;
+      let matched = false;
+      let m;
+      while ((m = re.exec(trimmed)) !== null) {
+        matched = true;
+        const val = parseFloat(m[1].replace(",", "."));
+        if (!isFinite(val) || val < 0) return NaN;
+        const u = m[2];
+        if (u.startsWith("ч") || u.startsWith("h")) total += val * 3600;
+        else if (u.startsWith("м") || u.startsWith("m")) total += val * 60;
+        else total += val;
+      }
+      if (matched) return total;
+    }
+
+    // 2) Dot/comma/semicolon/space friendly separators ("1.15" -> "1:15", "1 15" -> "1:15")
+    let norm = trimmed.replace(/;/g, ":");
+    if (!norm.includes(":")) {
+      const sp = norm.split(/\s+/).filter(Boolean);
+      if ((sp.length === 2 || sp.length === 3) && sp.every((p) => /^\d+$/.test(p))) {
+        norm = sp.join(":");
+      } else {
+        const dotMatch = norm.match(/^(\d+)[.,](\d{2})$/);
+        if (dotMatch && parseInt(dotMatch[2], 10) < 60) {
+          norm = `${dotMatch[1]}:${dotMatch[2]}`;
+        } else {
+          norm = norm.replace(",", ".");
+        }
+      }
+    } else {
+      norm = norm.replace(",", ".");
+    }
+
+    const parts = norm.split(":");
+    if (parts.length < 1 || parts.length > 3 || parts.some((p) => !p)) return NaN;
+
+    if (parts.length === 1) {
+      if (!/^\d+(?:\.\d+)?$/.test(parts[0])) return NaN;
+      return parseFloat(parts[0]);
+    }
+    if (parts.length === 2) {
+      if (!/^\d+$/.test(parts[0]) || !/^\d+(?:\.\d+)?$/.test(parts[1])) return NaN;
+      const sec = parseFloat(parts[1]);
+      if (sec >= 60) return NaN;
+      return parseInt(parts[0], 10) * 60 + sec;
+    }
+    if (!/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^\d+(?:\.\d+)?$/.test(parts[2])) return NaN;
+    const min = parseInt(parts[1], 10);
+    const sec = parseFloat(parts[2]);
+    if (min >= 60 || sec >= 60) return NaN;
+    return parseInt(parts[0], 10) * 3600 + min * 60 + sec;
+  }
+
+  function evaluateTimelineState() {
+    let rawStart = timeStartInput.value.trim();
+    let rawEnd = timeEndInput.value.trim();
+    if (!rawStart && !rawEnd) {
+      return { active: false, valid: true, startSec: null, endSec: null, startStr: null, endStr: null };
+    }
+
+    if (!rawEnd) {
+      const pair = splitSmartRange(rawStart);
+      if (pair) {
+        rawStart = pair[0];
+        rawEnd = pair[1];
+      }
+    } else if (!rawStart) {
+      const pair = splitSmartRange(rawEnd);
+      if (pair) {
+        rawStart = pair[0];
+        rawEnd = pair[1];
+      }
+    }
+
+    let startSec = rawStart ? parseSingleSmartTimecode(rawStart) : null;
+    let endSec = null;
+
+    if (rawEnd) {
+      if (rawEnd.startsWith("+")) {
+        const delta = parseSingleSmartTimecode(rawEnd.slice(1));
+        if (delta == null || Number.isNaN(delta) || delta <= 0) {
+          return { active: true, valid: false };
+        }
+        endSec = (startSec || 0) + delta;
+      } else {
+        endSec = parseSingleSmartTimecode(rawEnd);
+      }
+    }
+
+    if ((startSec != null && Number.isNaN(startSec)) || (endSec != null && Number.isNaN(endSec))) {
+      return { active: true, valid: false };
+    }
+
+    if (startSec != null && endSec != null) {
+      if (Math.abs(endSec - startSec) < 0.05) {
+        return { active: true, valid: false };
+      }
+      if (endSec < startSec) {
+        const tmp = startSec;
+        startSec = endSec;
+        endSec = tmp;
+      }
+    }
+
+    if (endSec != null && endSec <= 0) {
+      return { active: true, valid: false };
+    }
+
+    if ((startSec || 0) === 0 && endSec == null) {
+      return { active: false, valid: true, startSec: null, endSec: null, startStr: null, endStr: null };
+    }
+
+    return {
+      active: true,
+      valid: true,
+      startSec,
+      endSec,
+      startStr: formatClockSeconds(startSec || 0),
+      endStr: endSec != null ? formatClockSeconds(endSec) : null
+    };
+  }
+
+  function updateDownloadButtonLabel() {
+    const info = PRESETS[selectedPreset];
+    const audioMode = isAudioPreset(selectedPreset);
+    const tl = evaluateTimelineState();
+    if (audioMode) {
+      downloadTabLabel.textContent = tl.active && tl.valid ? `${info.badge} отр.` : `Звук ${info.badge}`;
+    } else {
+      downloadTabLabel.textContent = tl.active && tl.valid ? "Отрезок" : "С вкладки";
+    }
+  }
+
+  function updateTimecodeControls(shouldPersist = true) {
+    // Auto-split pasted/typed combined range like "01:15-01:45" immediately into Start & End fields!
+    if (timeStartInput.value.trim() && !timeEndInput.value.trim()) {
+      const pair = splitSmartRange(timeStartInput.value);
+      if (pair) {
+        const s = parseSingleSmartTimecode(pair[0]);
+        const e = pair[1].startsWith("+")
+          ? (s || 0) + parseSingleSmartTimecode(pair[1].slice(1))
+          : parseSingleSmartTimecode(pair[1]);
+        if (s != null && !Number.isNaN(s) && e != null && !Number.isNaN(e)) {
+          timeStartInput.value = formatClockSeconds(Math.min(s, e));
+          timeEndInput.value = formatClockSeconds(Math.max(s, e));
+        }
+      }
+    }
+
+    const hasRaw = Boolean(timeStartInput.value.trim() || timeEndInput.value.trim());
+    timeClearBtn.classList.toggle("hidden", !hasRaw);
+
+    const tl = evaluateTimelineState();
+    timeHint.classList.remove("hidden", "is-active", "is-error");
+    if (!hasRaw || !tl.active) {
+      timeHint.textContent = "весь ролик";
+    } else if (!tl.valid) {
+      timeHint.textContent = "формат ММ:СС";
+      timeHint.classList.add("is-error");
+    } else if (tl.endSec != null) {
+      const dur = Math.max(1, tl.endSec - (tl.startSec || 0));
+      timeHint.textContent = `✂ ${formatShortDuration(dur)}`;
+      timeHint.classList.add("is-active");
+    } else {
+      timeHint.textContent = `✂ с ${tl.startStr}`;
+      timeHint.classList.add("is-active");
+    }
+
+    updateDownloadButtonLabel();
+    if (shouldPersist) {
+      persistPendingTimeline();
+    }
   }
 
   function showBanner(text, kind = "info") {
@@ -485,12 +806,14 @@
       }
     }
 
-    const startTime = timeStartInput.value.trim();
-    const endTime = timeEndInput.value.trim();
-    if (!isValidTimecodeFormat(startTime) || !isValidTimecodeFormat(endTime)) {
-      showBanner("Неверный таймкод. Используйте ММ:СС или ЧЧ:ММ:СС (например, 01:15).", "warn");
+    const tl = evaluateTimelineState();
+    if (!tl.valid) {
+      showBanner("Неверный таймкод. Примеры: 01:15, 1.15, 1м 15с, +30с или 01:15-01:45.", "warn");
       return;
     }
+
+    const startTime = tl.active ? tl.startStr : null;
+    const endTime = tl.active ? tl.endStr : null;
 
     downloadTabBtn.disabled = true;
     urlSubmitBtn.disabled = true;
@@ -501,16 +824,20 @@
         url: explicitUrl ? explicitUrl.trim() : "",
         autoCompress: autoCompressAfterDownload,
         preset: selectedPreset,
-        startTime: startTime || null,
-        endTime: endTime || null
+        startTime,
+        endTime
       },
       (res) => {
         downloadTabBtn.disabled = !bridgeReady;
         urlSubmitBtn.disabled = !bridgeReady;
         if (!res || !res.ok) {
           showBanner(res?.error || "Не удалось начать скачивание с вкладки.", "err");
-        } else if (explicitUrl) {
-          urlInput.value = "";
+        } else {
+          // Immediately reset timeline after kicking off this download so it NEVER affects the next video!
+          clearTimeline(true);
+          if (explicitUrl) {
+            urlInput.value = "";
+          }
         }
       }
     );
@@ -1148,15 +1475,78 @@
     });
   });
 
-  timeStartInput.addEventListener("input", updateTimecodeControls);
-  timeEndInput.addEventListener("input", updateTimecodeControls);
-  timeClearBtn.addEventListener("click", () => {
-    timeStartInput.value = "";
-    timeEndInput.value = "";
-    updateTimecodeControls();
+  timeStartInput.addEventListener("input", () => updateTimecodeControls(true));
+  timeEndInput.addEventListener("input", () => updateTimecodeControls(true));
+  timeClearBtn.addEventListener("click", () => clearTimeline(true));
+
+  // Smart one-tap chips synced with the live <video> player on the open tab
+  smartFromNowBtn.addEventListener("click", () => {
+    if (!liveVideoState) return;
+    const nowSec = Math.floor(liveVideoState.currentTime || 0);
+    timeStartInput.value = formatClockSeconds(nowSec);
+    const curEnd = parseSingleSmartTimecode(timeEndInput.value);
+    if (curEnd != null && !Number.isNaN(curEnd) && curEnd <= nowSec) {
+      timeEndInput.value = "";
+    }
+    updateTimecodeControls(true);
   });
 
+  smartPlus30Btn.addEventListener("click", () => {
+    const dur = liveVideoState?.duration && isFinite(liveVideoState.duration) ? liveVideoState.duration : null;
+    const nowSec = Math.floor(liveVideoState?.currentTime || 0);
+    const existingStart = parseSingleSmartTimecode(timeStartInput.value);
+    const existingEnd = parseSingleSmartTimecode(timeEndInput.value);
+
+    let startSec;
+    let endSec;
+    if (existingStart != null && !Number.isNaN(existingStart)) {
+      startSec = existingStart;
+      endSec = (existingEnd != null && !Number.isNaN(existingEnd) && existingEnd > startSec)
+        ? existingEnd + 30
+        : startSec + 30;
+    } else {
+      startSec = nowSec;
+      endSec = nowSec + 30;
+    }
+    if (dur != null) endSec = Math.min(Math.floor(dur), endSec);
+    if (endSec <= startSec) endSec = startSec + 10;
+
+    timeStartInput.value = formatClockSeconds(startSec);
+    timeEndInput.value = formatClockSeconds(endSec);
+    updateTimecodeControls(true);
+  });
+
+  smartToNowBtn.addEventListener("click", () => {
+    if (!liveVideoState) return;
+    const nowSec = Math.max(1, Math.floor(liveVideoState.currentTime || 0));
+    timeEndInput.value = formatClockSeconds(nowSec);
+    const curStart = parseSingleSmartTimecode(timeStartInput.value);
+    if (curStart != null && !Number.isNaN(curStart) && curStart >= nowSec) {
+      timeStartInput.value = "00:00";
+    }
+    updateTimecodeControls(true);
+  });
+
+  // Normalize casually typed timecodes (e.g. "1.15" -> "01:15", "1м 30с" -> "01:30") on blur so user sees exact parsed time!
   [timeStartInput, timeEndInput].forEach((inputEl) => {
+    inputEl.addEventListener("blur", () => {
+      const raw = inputEl.value.trim();
+      if (!raw) return;
+      if (inputEl === timeEndInput && raw.startsWith("+")) {
+        const tl = evaluateTimelineState();
+        if (tl.valid && tl.endStr) {
+          timeStartInput.value = tl.startStr || "00:00";
+          timeEndInput.value = tl.endStr;
+          updateTimecodeControls(true);
+        }
+        return;
+      }
+      const parsed = parseSingleSmartTimecode(raw);
+      if (parsed != null && !Number.isNaN(parsed)) {
+        inputEl.value = formatClockSeconds(parsed);
+        updateTimecodeControls(true);
+      }
+    });
     inputEl.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -1308,4 +1698,6 @@
   // Start
   refreshActiveTabHost();
   checkHealthAndConnect();
+  liveVideoPollTimer = setInterval(refreshActiveVideoState, 1000);
+  window.addEventListener("unload", () => clearInterval(liveVideoPollTimer));
 })();

@@ -100,7 +100,7 @@ final class WebDownloader: @unchecked Sendable {
         // 1) Primary attempt: yt-dlp on the page URL (handles YouTube, TikTok, Instagram, X, Vimeo, Reddit, 1000+ sites).
         if let ytDlpURL {
             do {
-                return try await runYtDlp(
+                let rawOutput = try await runYtDlp(
                     jobID: jobID,
                     ytDlpURL: ytDlpURL,
                     targetURL: pageURL,
@@ -109,6 +109,14 @@ final class WebDownloader: @unchecked Sendable {
                     ffmpegBinDir: binaries.ffmpegURL.deletingLastPathComponent(),
                     section: section,
                     audioOnlyFormat: normalizedAudioFmt,
+                    onProgress: onProgress
+                )
+                return try await ensureTrimmedIfNeeded(
+                    jobID: jobID,
+                    output: rawOutput,
+                    section: section,
+                    audioOnlyFormat: normalizedAudioFmt,
+                    binaries: binaries,
                     onProgress: onProgress
                 )
             } catch SlimVidError.cancelled {
@@ -130,7 +138,7 @@ final class WebDownloader: @unchecked Sendable {
 
             if let ytDlpURL {
                 do {
-                    return try await runYtDlp(
+                    let rawOutput = try await runYtDlp(
                         jobID: jobID,
                         ytDlpURL: ytDlpURL,
                         targetURL: directURL,
@@ -139,6 +147,14 @@ final class WebDownloader: @unchecked Sendable {
                         ffmpegBinDir: binaries.ffmpegURL.deletingLastPathComponent(),
                         section: section,
                         audioOnlyFormat: normalizedAudioFmt,
+                        onProgress: onProgress
+                    )
+                    return try await ensureTrimmedIfNeeded(
+                        jobID: jobID,
+                        output: rawOutput,
+                        section: section,
+                        audioOnlyFormat: normalizedAudioFmt,
+                        binaries: binaries,
                         onProgress: onProgress
                     )
                 } catch SlimVidError.cancelled {
@@ -221,22 +237,51 @@ final class WebDownloader: @unchecked Sendable {
     }
 
     static func parseTimecodeSection(start rawStart: String?, end rawEnd: String?) throws -> TimecodeSection? {
-        let startTrimmed = (rawStart ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let endTrimmed = (rawEnd ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var startTrimmed = (rawStart ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var endTrimmed = (rawEnd ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !startTrimmed.isEmpty || !endTrimmed.isEmpty else {
             return nil
         }
 
-        let startSec: Double? = startTrimmed.isEmpty ? nil : try parseSingleTimecode(startTrimmed)
-        let endSec: Double? = endTrimmed.isEmpty ? nil : try parseSingleTimecode(endTrimmed)
-
-        if let s = startSec, let e = endSec, e <= s {
-            throw NSError(
-                domain: "SlimVidTimecode",
-                code: 400,
-                userInfo: [NSLocalizedDescriptionKey: "Конечный таймкод должен быть больше начального (например, 01:15 — 01:45)."]
-            )
+        // Smart range splitting if user pasted "01:15-01:45" or "от 1:15 до 1:45" into one field.
+        if endTrimmed.isEmpty, let pair = splitCombinedRange(startTrimmed) {
+            startTrimmed = pair.0
+            endTrimmed = pair.1
+        } else if startTrimmed.isEmpty, let pair = splitCombinedRange(endTrimmed) {
+            startTrimmed = pair.0
+            endTrimmed = pair.1
         }
+
+        var startSec: Double? = startTrimmed.isEmpty ? nil : try parseSingleTimecode(startTrimmed)
+        var endSec: Double?
+
+        if !endTrimmed.isEmpty {
+            // Support relative end duration like "+30", "+30с", "+1:00", "+1м 15с"
+            if endTrimmed.hasPrefix("+") {
+                let relRaw = String(endTrimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                let delta = try parseSingleTimecode(relRaw)
+                let base = startSec ?? 0
+                endSec = base + delta
+            } else {
+                endSec = try parseSingleTimecode(endTrimmed)
+            }
+        }
+
+        // Smart auto-swap if user accidentally entered end before start (e.g., 01:45 .. 01:15 -> 01:15 .. 01:45).
+        if let s = startSec, let e = endSec {
+            if abs(e - s) < 0.05 {
+                throw NSError(
+                    domain: "SlimVidTimecode",
+                    code: 400,
+                    userInfo: [NSLocalizedDescriptionKey: "Начало и конец отрезка совпадают — укажите диапазон длиннее 0 секунд."]
+                )
+            }
+            if e < s {
+                startSec = e
+                endSec = s
+            }
+        }
+
         if let e = endSec, e <= 0 {
             throw NSError(
                 domain: "SlimVidTimecode",
@@ -265,11 +310,84 @@ final class WebDownloader: @unchecked Sendable {
         )
     }
 
+    private static func splitCombinedRange(_ raw: String) -> (String, String)? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip leading Russian/English prepositions like "с ", "от ", "from "
+        let lower = text.lowercased()
+        for prefix in ["от ", "с ", "from "] where lower.hasPrefix(prefix) {
+            text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+        // Match separators: "-", "–", "—", " до ", " по ", " to "
+        for sep in ["–", "—", "-", " до ", " по ", " to "] {
+            if let range = text.range(of: sep, options: .caseInsensitive) {
+                let left = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let right = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !left.isEmpty && !right.isEmpty {
+                    return (left, right)
+                }
+            }
+        }
+        return nil
+    }
+
     private static func parseSingleTimecode(_ raw: String) throws -> Double {
-        let cleaned = raw
-            .replacingOccurrences(of: ",", with: ".")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { throw invalidTimecodeError() }
+
+        // 1) Natural unit syntax: "1ч 2м 30с", "1м 15с", "1m15s", "45с", "2м"
+        if trimmed.range(of: #"[чмcсhms]"#, options: .regularExpression) != nil {
+            let pattern = #"(\d+(?:[.,]\d+)?)\s*(ч|h|час\w*|м|m|мин\w*|с|c|s|сек\w*)"#
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
+                let matches = regex.matches(in: trimmed, range: nsRange)
+                if !matches.isEmpty {
+                    var total: Double = 0
+                    for m in matches {
+                        guard let numRange = Range(m.range(at: 1), in: trimmed),
+                              let unitRange = Range(m.range(at: 2), in: trimmed) else { continue }
+                        let numStr = String(trimmed[numRange]).replacingOccurrences(of: ",", with: ".")
+                        guard let val = Double(numStr), val.isFinite, val >= 0 else { throw invalidTimecodeError() }
+                        let unit = String(trimmed[unitRange])
+                        if unit.hasPrefix("ч") || unit.hasPrefix("h") {
+                            total += val * 3600
+                        } else if unit.hasPrefix("м") || unit.hasPrefix("m") {
+                            total += val * 60
+                        } else {
+                            total += val
+                        }
+                    }
+                    return total
+                }
+            }
+        }
+
+        // 2) Russian keyboard friendly separators:
+        //    - "1;15" -> "1:15"
+        //    - "1 15" or "1 02 30" -> "1:15" / "1:02:30"
+        //    - "1.15" or "1,15" (exactly 2 digits after dot/comma and < 60, without ':') -> "1:15"!
+        var normalized = trimmed.replacingOccurrences(of: ";", with: ":")
+        if !normalized.contains(":") {
+            // Check "H M S" or "M S" separated by spaces
+            let spaceParts = normalized.split(whereSeparator: \.isWhitespace).map(String.init)
+            if spaceParts.count == 2 || spaceParts.count == 3,
+               spaceParts.allSatisfy({ $0.allSatisfy(\.isNumber) }) {
+                normalized = spaceParts.joined(separator: ":")
+            } else if let dotOrComma = normalized.firstIndex(where: { $0 == "." || $0 == "," }) {
+                let left = String(normalized[..<dotOrComma])
+                let right = String(normalized[normalized.index(after: dotOrComma)...])
+                if !left.isEmpty && left.allSatisfy(\.isNumber) && right.count == 2 && right.allSatisfy(\.isNumber),
+                   let sec = Int(right), sec < 60 {
+                    normalized = "\(left):\(right)"
+                } else {
+                    normalized = normalized.replacingOccurrences(of: ",", with: ".")
+                }
+            }
+        } else {
+            normalized = normalized.replacingOccurrences(of: ",", with: ".")
+        }
+
+        let parts = normalized.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 1 && parts.count <= 3,
               parts.allSatisfy({ !$0.isEmpty }) else {
             throw invalidTimecodeError()
@@ -559,6 +677,88 @@ final class WebDownloader: @unchecked Sendable {
             fileURL: outURL,
             fileName: outURL.lastPathComponent,
             fileSizeBytes: Self.fileSize(at: outURL)
+        )
+    }
+
+    /// Safety net: if a site/extractor ignores yt-dlp `--download-sections` and returns a full-length file,
+    /// accurately trim it locally with ffmpeg-full so the user ALWAYS gets the exact requested range.
+    private func ensureTrimmedIfNeeded(
+        jobID: UUID,
+        output: DownloadOutput,
+        section: TimecodeSection?,
+        audioOnlyFormat: String?,
+        binaries: FFmpegBinaries,
+        onProgress: @escaping @Sendable (DownloadProgress) -> Void
+    ) async throws -> DownloadOutput {
+        guard let section else { return output }
+        guard let meta = try? await FFprobeService.probe(
+            url: output.fileURL,
+            ffprobeURL: binaries.ffprobeURL,
+            allowAudioOnly: true
+        ), let actualDuration = meta.durationSeconds, actualDuration > 0 else {
+            return output
+        }
+
+        let startSec = section.startSeconds ?? 0
+        let expectedDuration: Double? = section.endSeconds.map { max(0.2, $0 - startSec) }
+        // Only trim if yt-dlp returned a significantly longer file than requested (> expected + 4s).
+        guard let expected = expectedDuration, actualDuration > expected + 4.0 else {
+            return output
+        }
+
+        onProgress(DownloadProgress(fraction: 0.96, etaText: nil, speedText: nil, statusDetail: "Точная обрезка \(section.displayRange)…"))
+
+        let ext = output.fileURL.pathExtension.isEmpty ? (audioOnlyFormat ?? "mp4") : output.fileURL.pathExtension
+        let trimmedURL = output.fileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".trimmed_\(UUID().uuidString).\(ext)")
+
+        var args: [String] = ["-hide_banner", "-nostdin", "-y", "-v", "error"]
+        if startSec > 0 {
+            args += ["-ss", String(format: "%.3f", startSec)]
+        }
+        args += [
+            "-i", output.fileURL.path(percentEncoded: false),
+            "-t", String(format: "%.3f", expected)
+        ]
+
+        if audioOnlyFormat == "mp3" || ext.lowercased() == "mp3" {
+            args += ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-f", "mp3"]
+        } else if audioOnlyFormat == "m4a" || ext.lowercased() == "m4a" {
+            args += ["-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "ipod"]
+        } else {
+            args += [
+                "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart"
+            ]
+        }
+        args.append(trimmedURL.path(percentEncoded: false))
+
+        let (code, _) = try await runProcess(
+            jobID: jobID,
+            executableURL: binaries.ffmpegURL,
+            arguments: args
+        ) { _ in }
+
+        if isCancelled(jobID: jobID) {
+            try? FileManager.default.removeItem(at: trimmedURL)
+            clearCancelled(jobID: jobID)
+            throw SlimVidError.cancelled
+        }
+
+        guard code == 0, Self.fileSize(at: trimmedURL) > 0 else {
+            try? FileManager.default.removeItem(at: trimmedURL)
+            return output
+        }
+
+        let fm = FileManager.default
+        try? fm.removeItem(at: output.fileURL)
+        try fm.moveItem(at: trimmedURL, to: output.fileURL)
+        return DownloadOutput(
+            fileURL: output.fileURL,
+            fileName: output.fileName,
+            fileSizeBytes: Self.fileSize(at: output.fileURL)
         )
     }
 
