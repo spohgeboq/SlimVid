@@ -9,6 +9,7 @@ struct JobRowView: View {
     let onRemove: () -> Void
     let onRevealInFinder: (URL) -> Void
     let onCopyFile: (URL) -> Void
+    let onCompareImage: ((ImageCompareItem) -> Void)?
 
     @ViewState private var isHovering = false
 
@@ -44,10 +45,17 @@ struct JobRowView: View {
         switch job.state {
         case .failed:
             return Color.red.opacity(0.35)
-        case .completed:
+        case .completed, .completedImage:
             return Color.primary.opacity(isHovering ? 0.14 : 0.08)
         default:
             return Color.primary.opacity(isHovering ? 0.15 : 0.08)
+        }
+    }
+
+    private var isCompleted: Bool {
+        switch job.state {
+        case .completed, .completedImage: return true
+        default: return false
         }
     }
 
@@ -61,7 +69,7 @@ struct JobRowView: View {
                 } else {
                     ZStack {
                         Color.primary.opacity(0.06)
-                        Image(systemName: "film")
+                        Image(systemName: job.isImage ? "photo" : "film")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
@@ -74,7 +82,7 @@ struct JobRowView: View {
                     .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
             )
 
-            if case .completed = job.state {
+            if isCompleted {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white, .green)
@@ -91,14 +99,14 @@ struct JobRowView: View {
                 .truncationMode(.middle)
                 .help(job.inputURL.path(percentEncoded: false))
 
-            Text(job.preset.shortBadge)
+            Text(job.shortBadge)
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(job.isImage ? Color.purple : Color.secondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
+                        .fill(job.isImage ? Color.purple.opacity(0.12) : Color.primary.opacity(0.06))
                 )
         }
     }
@@ -107,6 +115,12 @@ struct JobRowView: View {
     private var metadataLine: some View {
         if let meta = job.metadata {
             Text(meta.summaryLine)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+        } else if let imgMeta = job.imageMetadata {
+            Text(imgMeta.summaryLine)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -138,6 +152,20 @@ struct JobRowView: View {
                 Text("Чтение метаданных…")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+            }
+            .padding(.top, 2)
+
+        case .processingImage(let update):
+            VStack(alignment: .leading, spacing: 3) {
+                ProgressView(value: update.fraction, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(.purple)
+
+                Text(update.statusText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
             }
             .padding(.top, 2)
 
@@ -182,6 +210,33 @@ struct JobRowView: View {
                 }
                 .font(.system(size: 11))
                 .monospacedDigit()
+            }
+            .padding(.top, 2)
+
+        case .completedImage(let result):
+            HStack(spacing: 6) {
+                Text(result.formattedHeadline)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+
+                Text(result.formattedChangeBadge)
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(result.badgeIsPositive ? Color.green : Color.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(result.badgeIsPositive ? Color.green.opacity(0.14) : Color.orange.opacity(0.14))
+                    )
+
+                if job.autoCopied {
+                    Label("В буфере ⌘V", systemImage: "checkmark")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                }
             }
             .padding(.top, 2)
 
@@ -252,14 +307,67 @@ struct JobRowView: View {
     @ViewBuilder
     private var actionsCluster: some View {
         switch job.state {
-        case .queued, .probing, .compressing:
+        case .queued, .probing, .compressing, .processingImage:
             Button(action: onCancel) {
                 Label("Отменить", systemImage: "xmark")
                     .labelStyle(.titleOnly)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("Отменить сжатие этого файла")
+            .help("Отменить обработку этого файла")
+
+        case .completedImage(let result):
+            HStack(spacing: 6) {
+                if let onCompareImage,
+                   FileManager.default.fileExists(atPath: job.inputURL.path(percentEncoded: false)) {
+                    Button {
+                        onCompareImage(
+                            ImageCompareItem(
+                                id: job.id,
+                                title: job.fileName,
+                                originalURL: job.inputURL,
+                                result: result
+                            )
+                        )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.lefthalf.inset.filled.arrow.left")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("До/После")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Сравнить оригинал и результат ползунком")
+                }
+
+                Button {
+                    onCopyFile(result.outputURL)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: job.justCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(job.justCopied ? "Скопировано" : "Копировать")
+                    }
+                    .foregroundStyle(job.justCopied ? .green : .primary)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    onRevealInFinder(result.outputURL)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Finder")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                removeIconButton
+            }
 
         case .completed(let result):
             HStack(spacing: 6) {

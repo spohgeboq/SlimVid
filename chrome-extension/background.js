@@ -6,7 +6,10 @@ const CFG = globalThis.SLIMVID_BRIDGE_CONFIG || {
 };
 
 const DEFAULT_SETTINGS = {
+  activeMode: "video",
   selectedPreset: "balanced",
+  selectedImagePreset: "upscale2x",
+  selectedImageModel: "photo",
   autoCompressAfterDownload: false,
   autoCompressUploads: true,
   autoCopyToClipboard: true,
@@ -92,6 +95,26 @@ async function setupExtension() {
         id: "slimvid-download-m4a",
         title: "SlimVid: Вытащить звук (M4A)",
         contexts: ["page", "link", "video"]
+      });
+      chrome.contextMenus.create({
+        id: "slimvid-img-upscale-2x",
+        title: "Улучшить картинку (AI 2×)",
+        contexts: ["image"]
+      });
+      chrome.contextMenus.create({
+        id: "slimvid-img-upscale-4x",
+        title: "Улучшить картинку (AI 4×)",
+        contexts: ["image"]
+      });
+      chrome.contextMenus.create({
+        id: "slimvid-img-remove-bg",
+        title: "Вырезать фон (PNG)",
+        contexts: ["image"]
+      });
+      chrome.contextMenus.create({
+        id: "slimvid-img-compress",
+        title: "Сжать картинку",
+        contexts: ["image"]
       });
     });
   }
@@ -416,6 +439,172 @@ async function startDownloadFromTab(providedTab, opts = {}) {
   }
 }
 
+// MARK: - Web Image Upscale / Remove BG / Compress Orchestration
+
+async function grabImageBytesFromTab(tabId, imageUrl) {
+  if (!tabId || !imageUrl) return null;
+  try {
+    const resp = await chrome.tabs.sendMessage(tabId, {
+      type: "SLIMVID_GRAB_IMAGE",
+      url: imageUrl
+    });
+    if (resp && resp.ok && resp.base64) return resp;
+  } catch (_e) {}
+  return null;
+}
+
+async function uploadGrabbedImageToBridge(grabbed, preset, model) {
+  const bytes = base64ToUint8Array(grabbed.base64);
+  const fileName = grabbed.fileName || "image.png";
+  const resp = await bridgeFetch("/api/image/process", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent(fileName),
+      "X-Image-Preset": preset,
+      "X-Image-Model": model
+    },
+    body: bytes
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `Ошибка обработки фото (${resp.status})`);
+  }
+  return data;
+}
+
+async function startImageFromWeb(opts = {}) {
+  const settings = await getSettings();
+  const imageUrl = (opts.imageUrl || "").trim();
+  const preset = opts.preset || settings.selectedImagePreset || "upscale2x";
+  const model = opts.model || settings.selectedImageModel || "photo";
+  const tab = opts.tab || null;
+  const feedbackTabId = opts.feedbackTabId || tab?.id || null;
+  const showInPageCard = Boolean(opts.showInPageCard);
+
+  if (!imageUrl) {
+    return { ok: false, error: "Не указана ссылка на изображение." };
+  }
+
+  const presetTitle = preset === "upscale4x"
+    ? "AI-апскейл 4×"
+    : preset === "upscale2x"
+      ? "AI-апскейл 2×"
+      : preset === "removeBackground"
+        ? "Удаление фона"
+        : "Сжатие фото";
+
+  if (feedbackTabId && showInPageCard) {
+    sendTabMessageSafe(feedbackTabId, {
+      type: "SLIMVID_DOWNLOAD_UPDATE",
+      job: {
+        id: "pending",
+        mediaType: "image",
+        fileName: presetTitle,
+        preset,
+        status: "downloading",
+        fraction: 0.1,
+        statusDetail: "Загрузка изображения…"
+      }
+    });
+  }
+
+  try {
+    let job = null;
+
+    // For blob:/data: URLs, grab directly inside the tab and upload bytes to SlimVidBridge.
+    if (!isHttpUrl(imageUrl)) {
+      const grabbed = await grabImageBytesFromTab(feedbackTabId, imageUrl);
+      if (!grabbed) {
+        throw new Error("Не удалось прочитать картинку со страницы.");
+      }
+      job = await uploadGrabbedImageToBridge(grabbed, preset, model);
+    } else {
+      const resp = await bridgeFetch("/api/image/process-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: imageUrl,
+          referer: tab?.url || imageUrl,
+          pageTitle: tab?.title || "",
+          preset,
+          model
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `Ошибка запуска (${resp.status})`);
+      }
+      job = data;
+    }
+
+    if (opts.watchInBackground && job?.id) {
+      watchImageJobWithFallback(job.id, {
+        tabId: feedbackTabId,
+        showInPageCard,
+        imageUrl,
+        preset,
+        model,
+        canFallbackToTabGrab: isHttpUrl(imageUrl) && Boolean(feedbackTabId)
+      });
+    }
+
+    return { ok: true, job };
+  } catch (err) {
+    const msg = err?.message || "Локальный движок SlimVidBridge не отвечает.";
+    if (feedbackTabId && showInPageCard) {
+      sendTabMessageSafe(feedbackTabId, {
+        type: "SLIMVID_DOWNLOAD_UPDATE",
+        job: { id: "pending", mediaType: "image", fileName: "Фото", status: "failed", errorMessage: msg }
+      });
+    }
+    showNotification("SlimVid — ошибка фото", msg);
+    return { ok: false, error: msg };
+  }
+}
+
+async function watchImageJobWithFallback(jobId, ctx) {
+  const maxPolls = 600;
+  for (let i = 0; i < maxPolls; i += 1) {
+    await new Promise((r) => setTimeout(r, 350));
+    try {
+      const resp = await bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (!resp.ok) return;
+      const job = await resp.json();
+
+      // If direct URL download failed due to site cookies/hotlink protection, seamlessly grab inside tab & retry!
+      if (job.status === "failed" && ctx.canFallbackToTabGrab && job.kind === "image_url") {
+        const grabbed = await grabImageBytesFromTab(ctx.tabId, ctx.imageUrl);
+        if (grabbed) {
+          try {
+            const retryJob = await uploadGrabbedImageToBridge(grabbed, ctx.preset, ctx.model);
+            if (retryJob?.id) {
+              // Remove failed direct-download attempt cleanly and watch the uploaded image job instead.
+              bridgeFetch(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" }).catch(() => {});
+              watchImageJobWithFallback(retryJob.id, Object.assign({}, ctx, { canFallbackToTabGrab: false }));
+              return;
+            }
+          } catch (_e) {}
+        }
+      }
+
+      if (ctx.tabId && ctx.showInPageCard) {
+        sendTabMessageSafe(ctx.tabId, { type: "SLIMVID_DOWNLOAD_UPDATE", job });
+      }
+
+      if (job.status === "completed" || job.status === "cancelled") {
+        return;
+      }
+      if (job.status === "failed") {
+        showNotification("SlimVid — ошибка фото", job.errorMessage || "Не удалось обработать изображение.");
+        return;
+      }
+    } catch (_e) {
+      return;
+    }
+  }
+}
+
 async function watchJobWithInPageUpdates(jobId, tabId, showInPageCard) {
   const maxPolls = 1800; // up to ~15 minutes at 500ms interval
   for (let i = 0; i < maxPolls; i += 1) {
@@ -524,6 +713,26 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       showInPageCard: true,
       feedbackTabId: tab?.id
     });
+  } else if (
+    info.menuItemId === "slimvid-img-upscale-2x" ||
+    info.menuItemId === "slimvid-img-upscale-4x" ||
+    info.menuItemId === "slimvid-img-remove-bg" ||
+    info.menuItemId === "slimvid-img-compress"
+  ) {
+    const presetMap = {
+      "slimvid-img-upscale-2x": "upscale2x",
+      "slimvid-img-upscale-4x": "upscale4x",
+      "slimvid-img-remove-bg": "removeBackground",
+      "slimvid-img-compress": "compressImage"
+    };
+    await startImageFromWeb({
+      imageUrl: info.srcUrl || info.linkUrl || "",
+      tab,
+      preset: presetMap[info.menuItemId],
+      watchInBackground: true,
+      showInPageCard: true,
+      feedbackTabId: tab?.id
+    });
   }
 });
 
@@ -564,6 +773,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ? Object.assign({ tabUrl: tab.url }, videoState)
           : { ok: false, tabUrl: tab.url }
       );
+    })();
+    return true;
+  }
+
+  if (msg.type === "PROCESS_IMAGE_URL") {
+    (async () => {
+      const result = await startImageFromWeb({
+        imageUrl: msg.url || "",
+        preset: msg.preset,
+        model: msg.model,
+        watchInBackground: false,
+        showInPageCard: false
+      });
+      sendResponse(result);
     })();
     return true;
   }

@@ -28,12 +28,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userData: String?,
         error: AutoreleasingUnsafeMutablePointer<NSString?>
     ) {
-        let urls = (pboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL]) ?? []
+        let urls = extractFileURLs(from: pboard)
         guard !urls.isEmpty else { return }
         QueueViewModel.shared.enqueue(urls: urls)
+        bringMainWindowToFront()
+    }
+
+    @objc(upscaleImages:userData:error:)
+    func upscaleImages(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let urls = extractFileURLs(from: pboard)
+        guard !urls.isEmpty else { return }
+        let vm = QueueViewModel.shared
+        let chosenPreset: ImageActionPreset = vm.selectedImagePreset.isUpscale ? vm.selectedImagePreset : .upscale2x
+        vm.enqueue(urls: urls, imagePresetOverride: chosenPreset)
+        bringMainWindowToFront()
+    }
+
+    @objc(removeImageBackground:userData:error:)
+    func removeImageBackground(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let urls = extractFileURLs(from: pboard)
+        guard !urls.isEmpty else { return }
+        QueueViewModel.shared.enqueue(urls: urls, imagePresetOverride: .removeBackground)
         bringMainWindowToFront()
     }
 
@@ -52,6 +75,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         QueueViewModel.shared.shutdown()
+    }
+
+    private func extractFileURLs(from pboard: NSPasteboard) -> [URL] {
+        (pboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]) ?? []
     }
 
     private func bringMainWindowToFront() {
@@ -76,48 +106,91 @@ struct SlimVidApp: App {
     var body: some Scene {
         Window("SlimVid", id: "main") {
             ContentView(viewModel: viewModel)
-                .frame(minWidth: 540, minHeight: 500)
+                .frame(minWidth: 560, minHeight: 520)
                 .onAppear {
                     appDelegate.openMainWindowAction = { [openWindow] in
                         openWindow(id: "main")
                     }
                 }
         }
-        .defaultSize(width: 640, height: 680)
+        .defaultSize(width: 660, height: 700)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Выбрать видео…") {
+                Button("Выбрать файлы…") {
                     viewModel.openFilePicker()
                 }
                 .keyboardShortcut("o", modifiers: .command)
             }
 
-            CommandMenu("Пресет") {
-                Button("Баланс (CRF 24)") {
-                    viewModel.selectedPreset = .balanced
+            CommandGroup(replacing: .pasteboard) {
+                Button("Скопировать") {
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
                 }
-                .keyboardShortcut("1", modifiers: .command)
+                .keyboardShortcut("c", modifiers: .command)
 
-                Button("Макс. качество (CRF 20)") {
-                    viewModel.selectedPreset = .maxQuality
+                Button("Вставить фото из буфера") {
+                    viewModel.pasteFromClipboard()
                 }
-                .keyboardShortcut("2", modifiers: .command)
+                .keyboardShortcut("v", modifiers: .command)
+            }
 
-                Button("Суперлёгкое (Web / Telegram)") {
-                    viewModel.selectedPreset = .webLightweight
+            CommandMenu("Режим и пресеты") {
+                Button("Режим: Видео") {
+                    viewModel.activeMode = .video
                 }
-                .keyboardShortcut("3", modifiers: .command)
+                Button("Режим: Фото (AI)") {
+                    viewModel.activeMode = .image
+                }
 
-                Button("Только звук (MP3)") {
-                    viewModel.selectedPreset = .audioMP3
-                }
-                .keyboardShortcut("4", modifiers: .command)
+                Divider()
 
-                Button("Только звук (M4A)") {
-                    viewModel.selectedPreset = .audioM4A
+                if viewModel.activeMode == .image {
+                    Button("Апскейл 2× (AI)") {
+                        viewModel.selectedImagePreset = .upscale2x
+                    }
+                    .keyboardShortcut("1", modifiers: .command)
+
+                    Button("Апскейл 4× (AI)") {
+                        viewModel.selectedImagePreset = .upscale4x
+                    }
+                    .keyboardShortcut("2", modifiers: .command)
+
+                    Button("Удалить фон (PNG)") {
+                        viewModel.selectedImagePreset = .removeBackground
+                    }
+                    .keyboardShortcut("3", modifiers: .command)
+
+                    Button("Сжать фото") {
+                        viewModel.selectedImagePreset = .compressImage
+                    }
+                    .keyboardShortcut("4", modifiers: .command)
+                } else {
+                    Button("Баланс (CRF 24)") {
+                        viewModel.selectedPreset = .balanced
+                    }
+                    .keyboardShortcut("1", modifiers: .command)
+
+                    Button("Макс. качество (CRF 20)") {
+                        viewModel.selectedPreset = .maxQuality
+                    }
+                    .keyboardShortcut("2", modifiers: .command)
+
+                    Button("Суперлёгкое (Web / Telegram)") {
+                        viewModel.selectedPreset = .webLightweight
+                    }
+                    .keyboardShortcut("3", modifiers: .command)
+
+                    Button("Только звук (MP3)") {
+                        viewModel.selectedPreset = .audioMP3
+                    }
+                    .keyboardShortcut("4", modifiers: .command)
+
+                    Button("Только звук (M4A)") {
+                        viewModel.selectedPreset = .audioM4A
+                    }
+                    .keyboardShortcut("5", modifiers: .command)
                 }
-                .keyboardShortcut("5", modifiers: .command)
 
                 Divider()
 

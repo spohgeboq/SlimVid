@@ -1,14 +1,33 @@
 import AppKit
 import AVFoundation
 import Foundation
+import ImageIO
 import QuickLookThumbnailing
+import SlimVidCore
 
 enum ThumbnailService {
     static func generateThumbnail(for url: URL, size: CGSize = CGSize(width: 128, height: 88)) async -> NSImage? {
+        if SupportedImageFormats.isSupported(url: url),
+           let imgThumb = imageIOThumbnail(for: url, maxPixelSize: Int(max(size.width, size.height) * 2)) {
+            return imgThumb
+        }
         if let qlImage = await quickLookThumbnail(for: url, size: size) {
             return qlImage
         }
         return await avAssetThumbnail(for: url, size: size)
+    }
+
+    private static func imageIOThumbnail(for url: URL, maxPixelSize: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
     }
 
     private static func quickLookThumbnail(for url: URL, size: CGSize) async -> NSImage? {

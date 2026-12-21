@@ -343,8 +343,10 @@
     const sub = document.createElement("div");
     sub.className = "sub";
 
+    const isImage = job.mediaType === "image";
+
     if (status === "downloading" || status === "queued") {
-      title.textContent = job.fileName || "Скачивание видео…";
+      title.textContent = job.fileName || (isImage ? "Загрузка фото…" : "Скачивание видео…");
       const pct = Math.round((job.fraction || 0) * 100);
       if (job.statusDetail) {
         sub.textContent = job.statusDetail;
@@ -354,8 +356,12 @@
         if (job.etaText) parts.push(`ETA ${job.etaText}`);
         sub.textContent = parts.join(" · ");
       } else {
-        sub.textContent = "Поиск видеопотока…";
+        sub.textContent = isImage ? "Загрузка изображения…" : "Поиск видеопотока…";
       }
+    } else if (status === "processing") {
+      title.textContent = job.fileName || "Обработка фото…";
+      const pct = Math.round((job.fraction || 0) * 100);
+      sub.textContent = job.statusDetail || `Обработка… ${pct}%`;
     } else if (status === "probing") {
       title.textContent = job.fileName || "Видео";
       sub.textContent = "Чтение метаданных (ffprobe)…";
@@ -382,9 +388,19 @@
       sub.textContent = `~/Downloads · ${job.originalSizeText || ""}${job.metadataSummary ? " · " + job.metadataSummary : ""}`;
     } else if (status === "completed") {
       title.textContent = `✓ Готово: ${job.outputFileName || job.fileName}`;
-      sub.textContent = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})`;
+      if (isImage) {
+        if (job.preset === "upscale2x" || job.preset === "upscale4x") {
+          sub.textContent = `${job.originalDimensions || ""} → ${job.outputDimensions || ""} (${job.changeBadge || ""}) · ${job.compressedSizeText || ""}`;
+        } else if (job.preset === "removeBackground") {
+          sub.textContent = `Фон удалён · ${job.outputDimensions || ""} · PNG`;
+        } else {
+          sub.textContent = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})`;
+        }
+      } else {
+        sub.textContent = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""} (${job.changeBadge || ""})`;
+      }
     } else if (status === "failed") {
-      title.textContent = "SlimVid — не удалось скачать";
+      title.textContent = isImage ? "SlimVid — не удалось обработать фото" : "SlimVid — не удалось скачать";
       sub.style.whiteSpace = "normal";
       sub.textContent = job.errorMessage || "Неизвестная ошибка";
     } else if (status === "cancelled") {
@@ -410,7 +426,7 @@
 
     liveDownloadCard.appendChild(top);
 
-    const isWorking = status === "queued" || status === "downloading" || status === "probing" || status === "compressing";
+    const isWorking = status === "queued" || status === "downloading" || status === "probing" || status === "compressing" || status === "processing";
     if (isWorking) {
       const track = document.createElement("div");
       track.className = "track";
@@ -594,6 +610,61 @@
         duration: isFinite(v.duration) && v.duration > 0 ? v.duration : null,
         paused: Boolean(v.paused)
       });
+      return true;
+    }
+
+    if (msg.type === "SLIMVID_GRAB_IMAGE" && msg.url) {
+      (async () => {
+        try {
+          const resp = await fetch(msg.url, { credentials: "include" });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            if (blob && blob.size > 0 && !blob.type.includes("text/html")) {
+              const buf = await blob.arrayBuffer();
+              const mime = blob.type || "image/png";
+              const ext = mime.includes("jpeg") || mime.includes("jpg")
+                ? "jpg"
+                : mime.includes("webp")
+                  ? "webp"
+                  : "png";
+              let stem = "image";
+              try {
+                const u = new URL(msg.url);
+                const last = (u.pathname.split("/").pop() || "").replace(/\.[^.]+$/, "");
+                if (last && last.length >= 2) stem = last.slice(0, 64);
+              } catch (_e) {}
+              sendResponse({
+                ok: true,
+                base64: arrayBufferToBase64(buf),
+                mimeType: mime,
+                fileName: `${stem}.${ext}`
+              });
+              return;
+            }
+          }
+        } catch (_e) {}
+
+        // Canvas fallback for same-origin or already-decoded <img> elements
+        try {
+          const imgs = Array.from(document.querySelectorAll("img"));
+          const match = imgs.find((el) => el.currentSrc === msg.url || el.src === msg.url);
+          if (match && match.naturalWidth > 0 && match.naturalHeight > 0) {
+            const canvas = document.createElement("canvas");
+            canvas.width = match.naturalWidth;
+            canvas.height = match.naturalHeight;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(match, 0, 0);
+            const dataUrl = canvas.toDataURL("image/png");
+            const b64 = dataUrl.split(",")[1];
+            if (b64) {
+              sendResponse({ ok: true, base64: b64, mimeType: "image/png", fileName: "image.png" });
+              return;
+            }
+          }
+        } catch (_e) {}
+
+        sendResponse({ ok: false });
+      })();
       return true;
     }
 

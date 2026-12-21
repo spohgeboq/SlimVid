@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Bindable var viewModel: QueueViewModel
     @ViewState private var isDropTargeted = false
+    @ViewState private var comparingItem: ImageCompareItem?
 
     var body: some View {
         ZStack {
@@ -17,8 +18,12 @@ struct ContentView: View {
                     bannerView(banner)
                 }
 
-                if let binaryError = viewModel.binaryError {
+                if viewModel.activeMode == .video, let binaryError = viewModel.binaryError {
                     missingBinaryBanner(binaryError)
+                } else if viewModel.activeMode == .image,
+                          viewModel.selectedImagePreset.isUpscale,
+                          let upscalerError = viewModel.upscalerError {
+                    missingBinaryBanner(upscalerError)
                 }
 
                 mainContent
@@ -37,6 +42,14 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.16), value: isDropTargeted)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
+        }
+        .sheet(item: $comparingItem) { item in
+            ImageCompareView(
+                item: item,
+                onCopy: { url in viewModel.copyFileToPasteboard(nil, url: url) },
+                onRevealInFinder: { url in viewModel.revealInFinder(url) },
+                onClose: { comparingItem = nil }
+            )
         }
     }
 
@@ -75,8 +88,23 @@ struct ContentView: View {
     }
 
     private var headerBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 12) {
+                Picker("Режим", selection: $viewModel.activeMode) {
+                    ForEach(AppMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 148)
+
+                Spacer(minLength: 8)
+
+                engineStatusPill
+            }
+
+            if viewModel.activeMode == .video {
                 Picker("Пресет", selection: selectedTabBinding) {
                     ForEach(PresetTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
@@ -84,29 +112,55 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 440)
 
-                Spacer(minLength: 8)
-
-                ffmpegStatusPill
-            }
-
-            HStack(spacing: 8) {
-                if viewModel.selectedPreset.isAudioOnly {
-                    Picker("Формат звука", selection: $viewModel.selectedPreset) {
-                        Text("MP3").tag(CompressionPreset.audioMP3)
-                        Text("M4A").tag(CompressionPreset.audioM4A)
+                HStack(spacing: 8) {
+                    if viewModel.selectedPreset.isAudioOnly {
+                        Picker("Формат звука", selection: $viewModel.selectedPreset) {
+                            Text("MP3").tag(CompressionPreset.audioMP3)
+                            Text("M4A").tag(CompressionPreset.audioM4A)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 112)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 112)
-                }
 
-                Text(viewModel.selectedPreset.subtitle)
+                    Text(viewModel.selectedPreset.subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else {
+                Picker("Режим фото", selection: $viewModel.selectedImagePreset) {
+                    ForEach(ImageActionPreset.allCases) { preset in
+                        Text(preset.title).tag(preset)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                HStack(spacing: 8) {
+                    if viewModel.selectedImagePreset.isUpscale {
+                        Picker("AI модель", selection: $viewModel.selectedUpscaleModel) {
+                            ForEach(UpscaleModel.allCases) { model in
+                                Text(model.title).tag(model)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 156)
+                    }
+
+                    Text(
+                        viewModel.selectedImagePreset.isUpscale
+                            ? viewModel.selectedUpscaleModel.subtitle
+                            : viewModel.selectedImagePreset.subtitle
+                    )
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -114,13 +168,29 @@ struct ContentView: View {
         .background(.bar)
     }
 
-    private var ffmpegStatusPill: some View {
-        HStack(spacing: 5) {
+    private var engineStatusPill: some View {
+        let isReady = viewModel.activeMode == .image
+            ? (viewModel.upscaler != nil)
+            : (viewModel.binaries != nil)
+        let label: String = {
+            if viewModel.activeMode == .image {
+                return viewModel.upscaler != nil ? "AI GPU готов" : "Нет AI-движка"
+            }
+            return viewModel.ffmpegVersionLabel ?? (viewModel.binaries != nil ? "FFmpeg готов" : "Нет FFmpeg")
+        }()
+        let tooltip: String = {
+            if viewModel.activeMode == .image {
+                return viewModel.upscaler?.binaryURL.path(percentEncoded: false) ?? "Запустите ./scripts/build_app.sh"
+            }
+            return viewModel.binaries?.ffmpegURL.path(percentEncoded: false) ?? "FFmpeg не найден"
+        }()
+
+        return HStack(spacing: 5) {
             Circle()
-                .fill(viewModel.binaries != nil ? Color.green : Color.red)
+                .fill(isReady ? Color.green : Color.red)
                 .frame(width: 7, height: 7)
 
-            Text(viewModel.ffmpegVersionLabel ?? (viewModel.binaries != nil ? "FFmpeg готов" : "Нет FFmpeg"))
+            Text(label)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -131,7 +201,7 @@ struct ContentView: View {
             Capsule(style: .continuous)
                 .fill(Color.primary.opacity(0.05))
         )
-        .help(viewModel.binaries?.ffmpegURL.path(percentEncoded: false) ?? "FFmpeg не найден")
+        .help(tooltip)
     }
 
     // MARK: - Banners
@@ -213,33 +283,56 @@ struct ContentView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: 84, height: 84)
+                    .frame(width: 82, height: 82)
 
                 VStack(spacing: 6) {
-                    Text("Перетащите видео сюда")
+                    Text(viewModel.activeMode == .image ? "Перетащите фото или нажмите ⌘V" : "Перетащите видео сюда")
                         .font(.system(size: 18, weight: .semibold))
 
-                    Text("MOV, MP4, M4V, MKV, WEBM · можно сразу несколько файлов")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
+                    Text(
+                        viewModel.activeMode == .image
+                            ? "PNG, JPG, WEBP, HEIC · AI 2×/4×, удаление фона, сжатие"
+                            : "MOV, MP4, M4V, MKV, WEBM · можно сразу несколько файлов"
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
                 }
 
-                Button {
-                    viewModel.openFilePicker()
-                } label: {
-                    Label("Выбрать файлы…", systemImage: "plus.circle.fill")
+                HStack(spacing: 10) {
+                    Button {
+                        viewModel.openFilePicker()
+                    } label: {
+                        Label(
+                            viewModel.activeMode == .image ? "Выбрать фото…" : "Выбрать файлы…",
+                            systemImage: "plus.circle.fill"
+                        )
                         .font(.system(size: 13, weight: .medium))
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(viewModel.binaries == nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
 
-                Text("Также можно перетащить файлы прямо на иконку SlimVid в Dock")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 4)
+                    if viewModel.activeMode == .image {
+                        Button {
+                            viewModel.pasteFromClipboard()
+                        } label: {
+                            Label("Из буфера (⌘V)", systemImage: "doc.on.clipboard")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
+                }
+
+                Text(
+                    viewModel.activeMode == .image
+                        ? "Работает также через ПКМ по фото в Finder и перетаскивание на иконку в Dock"
+                        : "Также можно перетащить видео или фото прямо на иконку SlimVid в Dock"
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding(28)
@@ -260,17 +353,26 @@ struct ContentView: View {
 
     private var queueView: some View {
         VStack(spacing: 0) {
-            // Compact add bar above queue
             HStack(spacing: 10) {
                 Button {
                     viewModel.openFilePicker()
                 } label: {
-                    Label("Выбрать файлы…", systemImage: "plus")
+                    Label(viewModel.activeMode == .image ? "Выбрать фото…" : "Выбрать файлы…", systemImage: "plus")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Text("или перетащите ещё видео в окно")
+                if viewModel.activeMode == .image {
+                    Button {
+                        viewModel.pasteFromClipboard()
+                    } label: {
+                        Label("Из буфера ⌘V", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Text(viewModel.activeMode == .image ? "или перетащите ещё фото" : "или перетащите ещё файлы в окно")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
 
@@ -290,7 +392,8 @@ struct ContentView: View {
                             onRetry: { viewModel.retryJob(job) },
                             onRemove: { viewModel.removeJob(job) },
                             onRevealInFinder: { url in viewModel.revealInFinder(url) },
-                            onCopyFile: { url in viewModel.copyFileToPasteboard(job, url: url) }
+                            onCopyFile: { url in viewModel.copyFileToPasteboard(job, url: url) },
+                            onCompareImage: { item in comparingItem = item }
                         )
                     }
                 }
@@ -331,7 +434,7 @@ struct ContentView: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.mini)
-                .help("Сразу копировать готовый файл в системный буфер обмена после сжатия.")
+                .help("Сразу копировать готовый файл в системный буфер обмена после обработки.")
 
                 Toggle(isOn: $viewModel.moveOriginalToTrash) {
                     Text("Оригинал в Корзину")
@@ -340,7 +443,7 @@ struct ContentView: View {
                 }
                 .toggleStyle(.switch)
                 .controlSize(.mini)
-                .help("Оригинал безопасно переносится в системную Корзину macOS (FileManager.trashItem) только после успешного создания готового MP4.")
+                .help("Оригинал безопасно переносится в системную Корзину macOS (FileManager.trashItem) только после успешного создания результата.")
 
                 Spacer(minLength: 8)
 
@@ -395,12 +498,14 @@ struct ContentView: View {
                 Text("Отпустите, чтобы добавить в очередь")
                     .font(.system(size: 16, weight: .semibold))
                 Text(
-                    viewModel.selectedPreset.isAudioOnly
-                        ? "Режим: \(viewModel.selectedPreset.title) · 192 kbps"
-                        : "Пресет: \(viewModel.selectedPreset.title) · CRF \(viewModel.selectedPreset.crf)"
+                    viewModel.activeMode == .image
+                        ? "Фото: \(viewModel.selectedImagePreset.title)\(viewModel.selectedImagePreset.isUpscale ? " · \(viewModel.selectedUpscaleModel.title)" : "")"
+                        : (viewModel.selectedPreset.isAudioOnly
+                            ? "Режим: \(viewModel.selectedPreset.title) · 192 kbps"
+                            : "Пресет: \(viewModel.selectedPreset.title) · CRF \(viewModel.selectedPreset.crf)")
                 )
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
             }
             .padding(24)
             .background(
@@ -430,8 +535,6 @@ struct ContentView: View {
     }
 }
 
-/// Safely extracts local file URLs from NSItemProvider drops, preserving Cyrillic, spaces,
-/// non-breaking spaces (\u00a0), and resolving macOS file-reference URLs (`/.file/id=...`).
 @MainActor
 private enum DropURLCollector {
     static func extractFileURLs(from providers: [NSItemProvider]) async -> [URL] {
@@ -460,7 +563,6 @@ private enum DropURLCollector {
                 }
 
                 if let url = resolvedURL {
-                    // Convert macOS file-reference URLs (/.file/id=...) to real POSIX file path URLs.
                     let filePathURL = (url as NSURL).filePathURL ?? url
                     continuation.resume(returning: filePathURL.standardizedFileURL)
                 } else {

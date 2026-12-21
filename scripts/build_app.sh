@@ -15,11 +15,33 @@ INSTALL_PATH="/Applications/${APP_NAME}.app"
 LAUNCH_AGENT_LABEL="com.nurkasym.slimvid.bridge"
 LAUNCH_AGENT_PLIST="$HOME/Library/LaunchAgents/${LAUNCH_AGENT_LABEL}.plist"
 APP_SUPPORT_DIR="$HOME/Library/Application Support/SlimVid"
+UPSCALER_DIR="$APP_SUPPORT_DIR/upscaler"
+UPSCALER_MODELS_DIR="$UPSCALER_DIR/models"
 TOKEN_FILE="$APP_SUPPORT_DIR/bridge.token"
 BRIDGE_PORT="17842"
+UPSCAYL_BIN_URL="https://github.com/upscayl/upscayl-ncnn/releases/download/20251207-174704/upscayl-bin-20251207-174704-macos.zip"
+UPSCAYL_MODELS_BASE="https://raw.githubusercontent.com/upscayl/upscayl/main/resources/models"
 
 ICON_SOURCE="$PROJECT_DIR/Resources/AppIconSource.png"
 README_ICON="$PROJECT_DIR/docs/icon.png"
+
+echo "==> 0/6 Ensuring local AI upscaler (upscayl-bin + UltraSharp/DigitalArt models)..."
+mkdir -p "$UPSCALER_MODELS_DIR"
+if [[ ! -x "$UPSCALER_DIR/upscayl-bin" ]]; then
+    echo "    Downloading upscayl-bin (universal macOS Metal/Vulkan)..."
+    TMP_ZIP="$(mktemp /tmp/slimvid-upscayl.XXXXXX.zip)"
+    curl -sL "$UPSCAYL_BIN_URL" -o "$TMP_ZIP"
+    unzip -o -j "$TMP_ZIP" "*/upscayl-bin" -d "$UPSCALER_DIR" >/dev/null
+    chmod +x "$UPSCALER_DIR/upscayl-bin"
+    xattr -dr com.apple.quarantine "$UPSCALER_DIR/upscayl-bin" 2>/dev/null || true
+    rm -f "$TMP_ZIP"
+fi
+for model_file in ultrasharp-4x.bin ultrasharp-4x.param digital-art-4x.bin digital-art-4x.param; do
+    if [[ ! -s "$UPSCALER_MODELS_DIR/$model_file" ]]; then
+        echo "    Downloading model: $model_file..."
+        curl -sL "$UPSCAYL_MODELS_BASE/$model_file" -o "$UPSCALER_MODELS_DIR/$model_file"
+    fi
+done
 
 echo "==> 1/6 Generating macOS (.icns), Chrome & README icons from AppIconSource.png..."
 rm -rf "$ICONSET_DIR" "$ICNS_PATH"
@@ -80,9 +102,9 @@ cat > "$HELPER_APP/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.0</string>
+    <string>1.4.0</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -189,6 +211,22 @@ status["com.nurkasym.slimvid - Сжать через SlimVid - compressVideos"] 
         "ServicesMenu": True,
     },
 }
+status["com.nurkasym.slimvid - Улучшить фото (SlimVid) - upscaleImages"] = {
+    "enabled_context_menu": True,
+    "enabled_services_menu": True,
+    "presentation_modes": {
+        "ContextMenu": True,
+        "ServicesMenu": True,
+    },
+}
+status["com.nurkasym.slimvid - Вырезать фон (SlimVid) - removeImageBackground"] = {
+    "enabled_context_menu": True,
+    "enabled_services_menu": True,
+    "presentation_modes": {
+        "ContextMenu": True,
+        "ServicesMenu": True,
+    },
+}
 with open(pbs_path, "wb") as f:
     plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
 PY
@@ -198,7 +236,7 @@ PY
     /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
     /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
     killall Finder >/dev/null 2>&1 || true
-    echo "✅ Enabled top-level Finder context menu: Сжать через SlimVid"
+    echo "✅ Enabled top-level Finder context menus: Сжать через SlimVid, Улучшить фото, Вырезать фон"
 
     echo "✅ Installed ${INSTALL_PATH}"
     echo "✅ Running LaunchAgent ${LAUNCH_AGENT_LABEL} on http://127.0.0.1:${BRIDGE_PORT}"

@@ -6,7 +6,40 @@
     token: ""
   };
 
-  const SUPPORTED_EXTS = new Set(["mov", "mp4", "m4v", "mkv", "webm"]);
+  const SUPPORTED_VIDEO_EXTS = new Set(["mov", "mp4", "m4v", "mkv", "webm"]);
+  const SUPPORTED_IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tiff", "tif", "avif"]);
+
+  const IMAGE_PRESETS = {
+    upscale2x: {
+      title: "Апскейл 2×",
+      badge: "AI 2×",
+      isUpscale: true,
+      subtitle: "AI-увеличение 2× · чёткие детали без мыла"
+    },
+    upscale4x: {
+      title: "Апскейл 4×",
+      badge: "AI 4×",
+      isUpscale: true,
+      subtitle: "AI-увеличение 4× · максимум резкости и текстур"
+    },
+    removeBackground: {
+      title: "Без фона",
+      badge: "Без фона",
+      isUpscale: false,
+      subtitle: "Apple Vision · прозрачный PNG за секунду"
+    },
+    compressImage: {
+      title: "Сжать",
+      badge: "Сжатие",
+      isUpscale: false,
+      subtitle: "Лёгкий вес · чёткий текст и цвета без потерь на глаз"
+    }
+  };
+
+  const IMAGE_MODELS = {
+    photo: { title: "Фото", desc: "UltraSharp 4×" },
+    artUI: { title: "Арт·UI", desc: "Digital Art 4×" }
+  };
 
   const PRESETS = {
     balanced: {
@@ -59,7 +92,18 @@
   const statusPill = document.getElementById("status-pill");
   const statusText = document.getElementById("status-text");
   const openTabBtn = document.getElementById("open-tab-btn");
+  const modeBtns = Array.from(document.querySelectorAll(".mode-btn"));
+  const videoControls = document.getElementById("video-controls");
+  const photoControls = document.getElementById("photo-controls");
   const segBtns = Array.from(document.querySelectorAll(".seg-btn"));
+  const photoSegBtns = Array.from(document.querySelectorAll(".photo-seg-btn"));
+  const photoPresetSubtitle = document.getElementById("photo-preset-subtitle");
+  const photoModelToggle = document.getElementById("photo-model-toggle");
+  const photoModelBtns = Array.from(document.querySelectorAll(".model-btn"));
+  const pasteImageBtn = document.getElementById("paste-image-btn");
+  const imageUrlForm = document.getElementById("image-url-form");
+  const imageUrlInput = document.getElementById("image-url-input");
+  const imageUrlSubmitBtn = document.getElementById("image-url-submit-btn");
   const presetSubtitle = document.getElementById("preset-subtitle");
   const audioFmtToggle = document.getElementById("audio-fmt-toggle");
   const audioFmtBtns = Array.from(document.querySelectorAll(".audio-fmt-btn"));
@@ -90,9 +134,12 @@
   const retryConnectBtn = document.getElementById("retry-connect-btn");
   const emptyState = document.getElementById("empty-state");
   const emptyTitle = document.getElementById("empty-title");
+  const emptySub = document.getElementById("empty-sub");
+  const emptyHint = document.getElementById("empty-hint");
   const queueState = document.getElementById("queue-state");
   const pickFilesBtn = document.getElementById("pick-files-btn");
   const addMoreBtn = document.getElementById("add-more-btn");
+  const toolbarHint = document.getElementById("toolbar-hint");
   const queueCounter = document.getElementById("queue-counter");
   const jobListEl = document.getElementById("job-list");
   const outputDirLabel = document.getElementById("output-dir-label");
@@ -103,8 +150,27 @@
   const dropOverlayPreset = document.getElementById("drop-overlay-preset");
   const fileInput = document.getElementById("file-input");
 
+  // Compare Modal DOM
+  const compareModal = document.getElementById("compare-modal");
+  const compareTitle = document.getElementById("compare-title");
+  const compareSub = document.getElementById("compare-sub");
+  const compareZoomBtn = document.getElementById("compare-zoom-btn");
+  const compareCloseBtn = document.getElementById("compare-close-btn");
+  const compareCanvas = document.getElementById("compare-canvas");
+  const compareAfterImg = document.getElementById("compare-after-img");
+  const compareBeforeImg = document.getElementById("compare-before-img");
+  const compareDivider = document.getElementById("compare-divider");
+  const compareLabelBefore = document.getElementById("compare-label-before");
+  const compareLabelAfter = document.getElementById("compare-label-after");
+  const compareRange = document.getElementById("compare-range");
+  const compareCopyBtn = document.getElementById("compare-copy-btn");
+  const compareFinderBtn = document.getElementById("compare-finder-btn");
+
   // State
+  let activeMode = "video"; // video | image
   let selectedPreset = "balanced";
+  let selectedImagePreset = "upscale2x";
+  let selectedImageModel = "photo";
   let lastAudioPreset = "audioMP3";
   let autoCompressAfterDownload = false;
   let autoCopyToClipboard = true;
@@ -118,6 +184,10 @@
 
   let bridgeConnected = false;
   let bridgeReady = false;
+  let upscalerReady = false;
+  let lastHealth = null;
+  let compareJobId = null;
+  let compareZoomed = false;
   let eventSource = null;
   let reconnectTimer = null;
   let bannerTimer = null;
@@ -141,11 +211,29 @@
   // Restore saved settings
   if (chrome.storage && chrome.storage.local) {
     chrome.storage.local.get(
-      ["selectedPreset", "autoCompressAfterDownload", "autoCopyToClipboard", "autoCompressUploads", "excludedHosts"],
+      [
+        "activeMode",
+        "selectedPreset",
+        "selectedImagePreset",
+        "selectedImageModel",
+        "autoCompressAfterDownload",
+        "autoCopyToClipboard",
+        "autoCompressUploads",
+        "excludedHosts"
+      ],
       (res) => {
         if (!res) return;
         if (res.selectedPreset && PRESETS[res.selectedPreset]) {
           setPreset(res.selectedPreset, false);
+        }
+        if (res.selectedImagePreset && IMAGE_PRESETS[res.selectedImagePreset]) {
+          setImagePreset(res.selectedImagePreset, false);
+        }
+        if (res.selectedImageModel && IMAGE_MODELS[res.selectedImageModel]) {
+          setImageModel(res.selectedImageModel, false);
+        }
+        if (res.activeMode === "image" || res.activeMode === "video") {
+          setMode(res.activeMode, false);
         }
         if (typeof res.autoCompressAfterDownload === "boolean") {
           autoCompressAfterDownload = res.autoCompressAfterDownload;
@@ -331,6 +419,95 @@
       : `Исключить ${activeTabHost} из автосжатия при отправке`;
   }
 
+  function setMode(mode, persist = true) {
+    if (mode !== "video" && mode !== "image") return;
+    activeMode = mode;
+
+    modeBtns.forEach((btn) => {
+      const isAct = btn.dataset.mode === mode;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+
+    videoControls.classList.toggle("hidden", mode !== "video");
+    photoControls.classList.toggle("hidden", mode !== "image");
+    updateModeCopy();
+    updateStatusBadgeFromHealth();
+
+    if (persist && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ activeMode: mode });
+    }
+    render();
+  }
+
+  function setImagePreset(key, persist = true) {
+    if (!IMAGE_PRESETS[key]) return;
+    selectedImagePreset = key;
+    const info = IMAGE_PRESETS[key];
+
+    photoSegBtns.forEach((btn) => {
+      const active = btn.dataset.imagePreset === key;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+
+    photoModelToggle.classList.toggle("hidden", !info.isUpscale);
+    photoPresetSubtitle.textContent = info.subtitle;
+    updateModeCopy();
+
+    if (persist && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ selectedImagePreset: key });
+    }
+  }
+
+  function setImageModel(modelKey, persist = true) {
+    if (!IMAGE_MODELS[modelKey]) return;
+    selectedImageModel = modelKey;
+    photoModelBtns.forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.model === modelKey);
+    });
+    updateModeCopy();
+
+    if (persist && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ selectedImageModel: modelKey });
+    }
+  }
+
+  function updateModeCopy() {
+    if (activeMode === "image") {
+      const pInfo = IMAGE_PRESETS[selectedImagePreset];
+      const mInfo = IMAGE_MODELS[selectedImageModel];
+      emptyTitle.textContent = "Перетащите фото или нажмите ⌘V";
+      emptySub.textContent = "PNG, JPG, WEBP, HEIC · AI 2×/4×, удаление фона, сжатие";
+      pickFilesBtn.textContent = "Выбрать фото…";
+      addMoreBtn.textContent = "+ Фото…";
+      toolbarHint.textContent = "или перетащите / ⌘V";
+      emptyHint.innerHTML =
+        "<strong>ПКМ по картинке</strong> на любом сайте → улучшить 2×/4×.<br />Результат сразу в буфере <strong>⌘V</strong> и в <code>~/Downloads</code>.";
+      dropOverlayTitle.textContent = `Отпустите: ${pInfo.title}`;
+      dropOverlayPreset.textContent = pInfo.isUpscale
+        ? `${pInfo.title} · модель ${mInfo.title} (${mInfo.desc})`
+        : pInfo.subtitle;
+    } else {
+      const info = PRESETS[selectedPreset];
+      const audioMode = isAudioPreset(selectedPreset);
+      emptyTitle.textContent = audioMode ? `Вытащить звук (${info.badge})` : "Перетащите видео сюда";
+      emptySub.textContent = "MOV, MP4, M4V, MKV, WEBM · видео и звук";
+      pickFilesBtn.textContent = "Выбрать файлы…";
+      addMoreBtn.textContent = "+ Файлы…";
+      toolbarHint.textContent = "или перетащите ещё";
+      emptyHint.innerHTML =
+        "<strong>⌥⇧S</strong> скачать · <strong>⌥⇧C</strong> сжать · отрезок по таймкодам.<br />Отправка в Telegram / Notion сжимается на лету.";
+      if (audioMode) {
+        dropOverlayTitle.textContent = `Отпустите, чтобы извлечь ${info.badge}`;
+        dropOverlayPreset.textContent = `Только звук · ${info.badge} 192 kbps`;
+      } else {
+        dropOverlayTitle.textContent = "Отпустите, чтобы сжать";
+        dropOverlayPreset.textContent = `Пресет: ${info.title} · CRF ${info.crf}`;
+      }
+    }
+  }
+
   function setPreset(key, persist = true) {
     if (!PRESETS[key]) return;
     selectedPreset = key;
@@ -355,18 +532,13 @@
       autoCompressDlCheck.disabled = true;
       autoCompressDlRow.classList.add("is-disabled");
       autoCompressDlLabel.textContent = `Скачает сразу аудио (${info.badge})`;
-      emptyTitle.textContent = `Вытащить звук (${info.badge})`;
-      dropOverlayTitle.textContent = `Отпустите, чтобы извлечь ${info.badge}`;
-      dropOverlayPreset.textContent = `Только звук · ${info.badge} 192 kbps`;
     } else {
       autoCompressDlCheck.disabled = false;
       autoCompressDlRow.classList.remove("is-disabled");
       autoCompressDlLabel.textContent = "Сжимать сразу после скачивания";
-      emptyTitle.textContent = "Перетащите видео сюда";
-      dropOverlayTitle.textContent = "Отпустите, чтобы сжать";
-      dropOverlayPreset.textContent = `Пресет: ${info.title} · CRF ${info.crf}`;
     }
 
+    updateModeCopy();
     updateDownloadButtonLabel();
 
     if (persist && chrome.storage && chrome.storage.local) {
@@ -620,7 +792,8 @@
       status === "queued" ||
       status === "downloading" ||
       status === "probing" ||
-      status === "compressing"
+      status === "compressing" ||
+      status === "processing"
     );
   }
 
@@ -633,14 +806,37 @@
     return fetch(`${CFG.baseUrl}${path}`, Object.assign({}, options, { headers }));
   }
 
+  function updateStatusBadgeFromHealth() {
+    if (!bridgeConnected || !lastHealth) return;
+    if (activeMode === "image") {
+      if (lastHealth.upscalerReady) {
+        const models = (lastHealth.upscalerModels || []).join(", ");
+        setStatus("ready", "AI готов", `upscayl-bin (Metal GPU) · модели: ${models} · Apple Vision`);
+      } else {
+        setStatus("error", "Нет AI-движка", lastHealth.upscalerError || "Запустите ./scripts/build_app.sh");
+      }
+      return;
+    }
+    if (lastHealth.ffmpegReady) {
+      const tipParts = [lastHealth.ffmpegPath || ""];
+      if (lastHealth.ytDlpVersion) tipParts.push(lastHealth.ytDlpVersion);
+      else tipParts.push("yt-dlp не установлен (brew install yt-dlp)");
+      setStatus("ready", lastHealth.ffmpegVersion || "FFmpeg готов", tipParts.filter(Boolean).join(" · "));
+    } else {
+      setStatus("error", "Нет FFmpeg", lastHealth.error || "");
+    }
+  }
+
   async function checkHealthAndConnect() {
     setStatus("connecting", "Подключение…");
     try {
       const resp = await apiFetch("/api/health");
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const health = await resp.json();
+      lastHealth = health;
       bridgeConnected = true;
       bridgeReady = Boolean(health.ffmpegReady);
+      upscalerReady = Boolean(health.upscalerReady);
 
       if (health.outputDirectory) {
         const shortDir = health.outputDirectory.replace(/^\/Users\/[^/]+/, "~");
@@ -648,23 +844,21 @@
         outputDirLabel.title = `Папка сохранения: ${health.outputDirectory}`;
       }
 
-      if (health.ffmpegReady) {
-        const tipParts = [health.ffmpegPath || ""];
-        if (health.ytDlpVersion) tipParts.push(health.ytDlpVersion);
-        else tipParts.push("yt-dlp не установлен (brew install yt-dlp)");
-        setStatus("ready", health.ffmpegVersion || "FFmpeg готов", tipParts.filter(Boolean).join(" · "));
+      updateStatusBadgeFromHealth();
+      if (health.ffmpegReady || health.upscalerReady) {
         offlineBanner.classList.add("hidden");
       } else {
-        setStatus("error", "Нет FFmpeg", health.error || "");
         showBanner(health.error || "FFmpeg не найден на этом Mac.", "err");
         offlineBanner.classList.add("hidden");
       }
 
-      setControlsEnabled(bridgeReady);
+      setControlsEnabled(bridgeReady || upscalerReady);
       connectSSE();
     } catch (_err) {
       bridgeConnected = false;
       bridgeReady = false;
+      upscalerReady = false;
+      lastHealth = null;
       setStatus("error", "Мост не запущен");
       offlineBanner.classList.remove("hidden");
       setControlsEnabled(false);
@@ -675,8 +869,10 @@
   function setControlsEnabled(enabled) {
     pickFilesBtn.disabled = !enabled;
     addMoreBtn.disabled = !enabled;
-    downloadTabBtn.disabled = !enabled;
-    urlSubmitBtn.disabled = !enabled;
+    downloadTabBtn.disabled = !bridgeReady;
+    urlSubmitBtn.disabled = !bridgeReady;
+    pasteImageBtn.disabled = !bridgeConnected;
+    imageUrlSubmitBtn.disabled = !bridgeConnected;
   }
 
   function setStatus(state, label, tooltip = "") {
@@ -924,41 +1120,234 @@
     });
   }
 
-  // MARK: - Enqueue Local Files (Drag & Drop / Picker)
+  // MARK: - Enqueue Local Files (Videos + Images, Auto-Routing!)
+
+  function extractImageThumbnail(file) {
+    return new Promise((resolve) => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          const w = 112;
+          const h = 78;
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+          const sw = img.naturalWidth * scale;
+          const sh = img.naturalHeight * scale;
+          ctx.drawImage(img, (w - sw) / 2, (h - sh) / 2, sw, sh);
+          URL.revokeObjectURL(objectUrl);
+          resolve(canvas.toDataURL("image/jpeg", 0.78));
+        } catch (_e) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(null);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        resolve(null);
+      };
+      img.src = objectUrl;
+    });
+  }
 
   function enqueueFiles(fileList) {
-    if (!bridgeConnected || !bridgeReady) {
+    if (!bridgeConnected) {
       showBanner("Сначала убедитесь, что локальный движок SlimVidBridge запущен.", "err");
       checkHealthAndConnect();
       return;
     }
 
     const files = Array.from(fileList || []);
-    const valid = [];
+    const videos = [];
+    const images = [];
     let skipped = 0;
 
     for (const file of files) {
       const ext = (file.name.split(".").pop() || "").toLowerCase();
-      if (SUPPORTED_EXTS.has(ext)) valid.push(file);
-      else skipped += 1;
+      if (SUPPORTED_VIDEO_EXTS.has(ext)) {
+        videos.push(file);
+      } else if (SUPPORTED_IMAGE_EXTS.has(ext) || (file.type && file.type.startsWith("image/"))) {
+        images.push(file);
+      } else {
+        skipped += 1;
+      }
     }
 
-    if (valid.length === 0) {
+    if (videos.length === 0 && images.length === 0) {
       if (skipped > 0) {
-        showBanner("Поддерживаются только видео: .mov, .mp4, .m4v, .mkv, .webm", "warn");
+        showBanner("Поддерживаются видео (MOV, MP4, MKV, WEBM) и фото (PNG, JPG, WEBP, HEIC).", "warn");
       }
       return;
     }
 
+    // Smart auto-switch mode if user drops images while in Video mode (or videos while in Photo mode).
+    if (images.length > 0 && videos.length === 0 && activeMode !== "image") {
+      setMode("image");
+    } else if (videos.length > 0 && images.length === 0 && activeMode !== "video") {
+      setMode("video");
+    }
+
     if (skipped > 0) {
-      showBanner(`Добавлено видео: ${valid.length}. Пропущено неподдерживаемых: ${skipped}.`, "info");
+      showBanner(`Добавлено: ${videos.length + images.length}. Пропущено неподдерживаемых: ${skipped}.`, "info");
     }
 
     if (countActiveJobs() === 0) batchCompleted = [];
 
-    const preset = selectedPreset;
-    for (const file of valid) {
-      uploadAndCompressFile(file, preset);
+    for (const file of videos) {
+      uploadAndCompressFile(file, selectedPreset);
+    }
+    for (const file of images) {
+      uploadAndProcessImage(file, selectedImagePreset, selectedImageModel);
+    }
+  }
+
+  function uploadAndProcessImage(file, imagePreset, imageModel) {
+    const tempId = `upload-img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const fileName = file.name || "clipboard.png";
+    const placeholder = {
+      id: tempId,
+      kind: "image",
+      mediaType: "image",
+      fileName,
+      preset: imagePreset,
+      presetBadge: IMAGE_PRESETS[imagePreset]?.badge || "AI 2×",
+      imageModel,
+      status: "uploading",
+      uploadFraction: 0,
+      originalSizeBytes: file.size,
+      createdAt: Date.now() / 1000,
+      xhr: null
+    };
+
+    uploadingJobs.set(tempId, placeholder);
+    prevActiveCount = countActiveJobs();
+    render();
+
+    extractImageThumbnail(file).then((dataUrl) => {
+      if (!dataUrl) return;
+      thumbnails.set(tempId, dataUrl);
+      if (placeholder.serverId) thumbnails.set(placeholder.serverId, dataUrl);
+      render();
+    });
+
+    const xhr = new XMLHttpRequest();
+    placeholder.xhr = xhr;
+
+    xhr.open("POST", `${CFG.baseUrl}/api/image/process`, true);
+    xhr.setRequestHeader("X-SlimVid-Token", CFG.token);
+    xhr.setRequestHeader("X-File-Name", encodeURIComponent(fileName));
+    xhr.setRequestHeader("X-Image-Preset", imagePreset);
+    xhr.setRequestHeader("X-Image-Model", imageModel);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        placeholder.uploadFraction = Math.min(0.99, ev.loaded / ev.total);
+        render();
+      }
+    };
+
+    xhr.onload = () => {
+      uploadingJobs.delete(tempId);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const job = JSON.parse(xhr.responseText);
+          placeholder.serverId = job.id;
+          if (thumbnails.has(tempId)) {
+            thumbnails.set(job.id, thumbnails.get(tempId));
+            thumbnails.delete(tempId);
+          }
+          if (!serverJobs.has(job.id)) serverJobs.set(job.id, job);
+        } catch (_e) {}
+      } else {
+        let msg = `Ошибка передачи фото (${xhr.status})`;
+        try {
+          const errObj = JSON.parse(xhr.responseText);
+          if (errObj.error) msg = errObj.error;
+        } catch (_e) {}
+        showBanner(`${fileName}: ${msg}`, "err");
+      }
+      prevActiveCount = countActiveJobs();
+      render();
+    };
+
+    xhr.onerror = () => {
+      uploadingJobs.delete(tempId);
+      showBanner(`Не удалось передать «${fileName}» локальному движку.`, "err");
+      prevActiveCount = countActiveJobs();
+      render();
+    };
+
+    xhr.onabort = () => {
+      uploadingJobs.delete(tempId);
+      thumbnails.delete(tempId);
+      prevActiveCount = countActiveJobs();
+      render();
+    };
+
+    xhr.send(file);
+  }
+
+  async function triggerImageUrlProcess(rawUrl) {
+    if (!bridgeConnected) {
+      showBanner("Сначала убедитесь, что локальный движок SlimVidBridge запущен.", "err");
+      checkHealthAndConnect();
+      return;
+    }
+    const trimmed = (rawUrl || "").trim();
+    if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+      showBanner("Введите корректную ссылку http:// или https:// на изображение.", "warn");
+      return;
+    }
+
+    imageUrlSubmitBtn.disabled = true;
+    chrome.runtime.sendMessage(
+      {
+        type: "PROCESS_IMAGE_URL",
+        url: trimmed,
+        preset: selectedImagePreset,
+        model: selectedImageModel
+      },
+      (res) => {
+        imageUrlSubmitBtn.disabled = !bridgeConnected;
+        if (!res || !res.ok) {
+          showBanner(res?.error || "Не удалось обработать фото по ссылке.", "err");
+        } else {
+          imageUrlInput.value = "";
+        }
+      }
+    );
+  }
+
+  async function pasteImageFromClipboard() {
+    if (!bridgeConnected) {
+      showBanner("Сначала убедитесь, что локальный движок SlimVidBridge запущен.", "err");
+      checkHealthAndConnect();
+      return;
+    }
+    if (!navigator.clipboard || !navigator.clipboard.read) {
+      showBanner("Нажмите ⌘V на клавиатуре, чтобы вставить картинку из буфера.", "info");
+      return;
+    }
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const ext = imgType.includes("jpeg") ? "jpg" : imgType.includes("webp") ? "webp" : "png";
+          const file = new File([blob], `clipboard_${Date.now()}.${ext}`, { type: imgType });
+          setMode("image");
+          uploadAndProcessImage(file, selectedImagePreset, selectedImageModel);
+          return;
+        }
+      }
+      showBanner("В буфере обмена нет картинки. Скопируйте фото или сделайте скриншот и нажмите ⌘V.", "warn");
+    } catch (_e) {
+      showBanner("Нажмите ⌘V на клавиатуре, чтобы вставить картинку из буфера.", "info");
     }
   }
 
@@ -1167,7 +1556,12 @@
 
     let savedBytes = 0;
     for (const j of jobs) {
-      if (j.status === "completed" && j.originalSizeBytes && j.compressedSizeBytes) {
+      if (
+        j.status === "completed" &&
+        j.originalSizeBytes &&
+        j.compressedSizeBytes &&
+        (j.mediaType !== "image" || j.preset === "compressImage")
+      ) {
         savedBytes += Math.max(0, j.originalSizeBytes - j.compressedSizeBytes);
       }
     }
@@ -1194,14 +1588,22 @@
     top.className = "job-top";
 
     const thumb = document.createElement("div");
-    thumb.className = "thumb";
+    const isImageJob = job.mediaType === "image";
+    thumb.className = "thumb" + (isImageJob && job.preset === "removeBackground" ? " checkerboard" : "");
     const thumbData = thumbnails.get(job.id);
-    const jobIsAudio = isAudioPreset(job.preset);
-    if (thumbData && !jobIsAudio) {
+    const jobIsAudio = !isImageJob && isAudioPreset(job.preset);
+    if (isImageJob && job.status === "completed") {
+      const img = document.createElement("img");
+      img.src = `${CFG.baseUrl}/api/jobs/${encodeURIComponent(job.id)}/preview?token=${encodeURIComponent(CFG.token)}`;
+      img.alt = "";
+      thumb.appendChild(img);
+    } else if (thumbData && !jobIsAudio) {
       const img = document.createElement("img");
       img.src = thumbData;
       img.alt = "";
       thumb.appendChild(img);
+    } else if (isImageJob) {
+      thumb.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="2.5" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="9.5" r="1.6" fill="currentColor"/><path d="M4.5 17.5L9.5 12.5L13 15.8L16 13L19.5 17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     } else if (jobIsAudio) {
       thumb.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M9 18V6L20 4V16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.5" cy="18" r="2.5" stroke="currentColor" stroke-width="1.8"/><circle cx="17.5" cy="16" r="2.5" stroke="currentColor" stroke-width="1.8"/></svg>`;
     } else if (job.kind === "download") {
@@ -1235,7 +1637,10 @@
     nameRow.appendChild(nameEl);
 
     const badge = document.createElement("span");
-    if (job.kind === "intercept") {
+    if (isImageJob) {
+      badge.className = "preset-badge ai-tag";
+      badge.textContent = job.presetBadge || IMAGE_PRESETS[job.preset]?.badge || "AI";
+    } else if (job.kind === "intercept") {
       badge.className = "preset-badge web-tag";
       badge.textContent = "На сайт";
     } else if (jobIsAudio) {
@@ -1284,7 +1689,8 @@
     // Status body
     if (job.status === "uploading") {
       const pct = Math.round((job.uploadFraction || 0) * 100);
-      card.appendChild(buildProgressBlock(pct, `Передача в FFmpeg… ${pct}%`, false, () => cancelJob(job.id)));
+      const targetName = isImageJob ? "AI-движок" : "FFmpeg";
+      card.appendChild(buildProgressBlock(pct, `Передача в ${targetName}… ${pct}%`, false, () => cancelJob(job.id)));
     } else if (job.status === "queued") {
       card.appendChild(buildProgressBlock(0, "В очереди…", true, () => cancelJob(job.id)));
     } else if (job.status === "downloading") {
@@ -1298,9 +1704,13 @@
         if (job.etaText) parts.push(`ETA ${job.etaText}`);
         label = parts.join(" · ");
       } else {
-        label = "Поиск потока видео…";
+        label = isImageJob ? "Загрузка картинки…" : "Поиск потока видео…";
       }
       card.appendChild(buildProgressBlock(pct, label, pct === 0 && !job.statusDetail, () => cancelJob(job.id), true));
+    } else if (job.status === "processing") {
+      const pct = Math.round((job.fraction || 0) * 100);
+      const label = job.statusDetail || `Обработка… ${pct}%`;
+      card.appendChild(buildProgressBlock(pct, label, pct <= 8, () => cancelJob(job.id)));
     } else if (job.status === "probing") {
       card.appendChild(buildProgressBlock(0, "Чтение метаданных…", true, () => cancelJob(job.id)));
     } else if (job.status === "compressing") {
@@ -1374,15 +1784,35 @@
       stats.className = "result-stats";
 
       const sizes = document.createElement("span");
-      const fromText = job.originalSizeText || formatBytes(job.originalSizeBytes || 0);
-      const toText = job.compressedSizeText || formatBytes(job.compressedSizeBytes || 0);
-      sizes.textContent = `${fromText} → ${toText}`;
-      stats.appendChild(sizes);
-
       const pill = document.createElement("span");
-      const pct = job.reductionPercentage || 0;
-      pill.className = "change-pill " + (pct > 0 ? "saved" : pct < 0 ? "larger" : "neutral");
-      pill.textContent = job.changeBadge || "0%";
+
+      if (isImageJob) {
+        if (job.preset === "upscale2x" || job.preset === "upscale4x") {
+          sizes.textContent = `${job.originalDimensions || ""} → ${job.outputDimensions || ""}`;
+          pill.className = "change-pill saved";
+          pill.textContent = job.changeBadge || "AI";
+        } else if (job.preset === "removeBackground") {
+          sizes.textContent = `${job.outputDimensions || ""} · ${job.compressedSizeText || ""}`;
+          pill.className = "change-pill saved";
+          pill.textContent = "PNG";
+        } else {
+          const fromText = job.originalSizeText || formatBytes(job.originalSizeBytes || 0);
+          const toText = job.compressedSizeText || formatBytes(job.compressedSizeBytes || 0);
+          sizes.textContent = `${fromText} → ${toText}`;
+          const pct = job.reductionPercentage || 0;
+          pill.className = "change-pill " + (pct > 0 ? "saved" : pct < 0 ? "larger" : "neutral");
+          pill.textContent = job.changeBadge || "0%";
+        }
+      } else {
+        const fromText = job.originalSizeText || formatBytes(job.originalSizeBytes || 0);
+        const toText = job.compressedSizeText || formatBytes(job.compressedSizeBytes || 0);
+        sizes.textContent = `${fromText} → ${toText}`;
+        const pct = job.reductionPercentage || 0;
+        pill.className = "change-pill " + (pct > 0 ? "saved" : pct < 0 ? "larger" : "neutral");
+        pill.textContent = job.changeBadge || "0%";
+      }
+
+      stats.appendChild(sizes);
       stats.appendChild(pill);
       row.appendChild(stats);
 
@@ -1395,18 +1825,27 @@
         sent.textContent = "Передано на сайт";
         actions.appendChild(sent);
       } else {
+        if (isImageJob && job.canCompare) {
+          const cmpBtn = document.createElement("button");
+          cmpBtn.className = "btn btn-accent-soft btn-sm";
+          cmpBtn.textContent = "До/После";
+          cmpBtn.title = "Сравнить оригинал и результат ползунком";
+          cmpBtn.addEventListener("click", () => openCompareModal(job));
+          actions.appendChild(cmpBtn);
+        }
+
         const isCopied = copiedJobIds.has(job.id);
         const showCopied = isCopied || Boolean(job.autoCopied);
         const copyBtn = document.createElement("button");
         copyBtn.className = "btn btn-secondary btn-sm" + (showCopied ? " btn-copied" : "");
         copyBtn.textContent = isCopied ? "✓ Скопировано" : (job.autoCopied ? "✓ В буфере" : "Копировать");
-        copyBtn.title = "Скопировать готовый MP4 в буфер обмена (⌘V)";
+        copyBtn.title = "Скопировать готовый файл в буфер обмена (⌘V)";
         copyBtn.addEventListener("click", () => copyJobFile(job.id));
         actions.appendChild(copyBtn);
 
         const finderBtn = document.createElement("button");
         finderBtn.className = "btn btn-secondary btn-sm";
-        finderBtn.textContent = "В Finder";
+        finderBtn.textContent = "Finder";
         finderBtn.title = "Показать готовый файл в Finder";
         finderBtn.addEventListener("click", () => revealJobFile(job.id));
         actions.appendChild(finderBtn);
@@ -1460,7 +1899,109 @@
     return wrap;
   }
 
+  // MARK: - Before / After Compare Modal
+
+  function setComparePosition(pct) {
+    const clamped = Math.max(0, Math.min(100, pct));
+    compareBeforeImg.style.clipPath = `inset(0 ${100 - clamped}% 0 0)`;
+    compareDivider.style.left = `${clamped}%`;
+    compareRange.value = String(Math.round(clamped));
+  }
+
+  function openCompareModal(job) {
+    compareJobId = job.id;
+    compareZoomed = false;
+    compareCanvas.classList.remove("zoomed");
+    compareZoomBtn.textContent = "1×";
+
+    const tok = encodeURIComponent(CFG.token);
+    const idEnc = encodeURIComponent(job.id);
+    compareBeforeImg.src = `${CFG.baseUrl}/api/jobs/${idEnc}/original?token=${tok}`;
+    compareAfterImg.src = `${CFG.baseUrl}/api/jobs/${idEnc}/preview?token=${tok}`;
+
+    compareTitle.textContent = job.outputFileName || job.fileName;
+    if (job.originalDimensions && job.outputDimensions) {
+      compareSub.textContent = `${job.originalDimensions} → ${job.outputDimensions} · ${job.changeBadge || ""}`;
+      compareLabelBefore.textContent = `До · ${job.originalDimensions}`;
+      compareLabelAfter.textContent = `После · ${job.outputDimensions}`;
+    } else {
+      compareSub.textContent = `${job.originalSizeText || ""} → ${job.compressedSizeText || ""}`;
+      compareLabelBefore.textContent = "До";
+      compareLabelAfter.textContent = "После";
+    }
+
+    setComparePosition(50);
+    compareModal.classList.remove("hidden");
+  }
+
+  function closeCompareModal() {
+    compareModal.classList.add("hidden");
+    compareJobId = null;
+  }
+
+  compareCloseBtn.addEventListener("click", closeCompareModal);
+  compareZoomBtn.addEventListener("click", () => {
+    compareZoomed = !compareZoomed;
+    compareCanvas.classList.toggle("zoomed", compareZoomed);
+    compareZoomBtn.textContent = compareZoomed ? "2×" : "1×";
+  });
+  compareRange.addEventListener("input", () => setComparePosition(Number(compareRange.value)));
+
+  let isDraggingCompare = false;
+  function updateCompareFromPointer(clientX) {
+    const rect = compareCanvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setComparePosition(pct);
+  }
+  compareCanvas.addEventListener("pointerdown", (ev) => {
+    isDraggingCompare = true;
+    compareCanvas.setPointerCapture(ev.pointerId);
+    updateCompareFromPointer(ev.clientX);
+  });
+  compareCanvas.addEventListener("pointermove", (ev) => {
+    if (!isDraggingCompare) return;
+    updateCompareFromPointer(ev.clientX);
+  });
+  compareCanvas.addEventListener("pointerup", () => {
+    isDraggingCompare = false;
+  });
+  compareCanvas.addEventListener("pointercancel", () => {
+    isDraggingCompare = false;
+  });
+
+  compareCopyBtn.addEventListener("click", async () => {
+    if (!compareJobId) return;
+    await copyJobFile(compareJobId);
+    compareCopyBtn.textContent = "✓ Скопировано";
+    setTimeout(() => { compareCopyBtn.textContent = "Копировать ⌘V"; }, 1800);
+  });
+  compareFinderBtn.addEventListener("click", () => {
+    if (compareJobId) revealJobFile(compareJobId);
+  });
+
   // MARK: - Event Listeners
+
+  modeBtns.forEach((btn) => {
+    btn.addEventListener("click", () => setMode(btn.dataset.mode));
+  });
+
+  photoSegBtns.forEach((btn) => {
+    btn.addEventListener("click", () => setImagePreset(btn.dataset.imagePreset));
+  });
+
+  photoModelBtns.forEach((btn) => {
+    btn.addEventListener("click", () => setImageModel(btn.dataset.model));
+  });
+
+  pasteImageBtn.addEventListener("click", () => pasteImageFromClipboard());
+
+  imageUrlForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    if (imageUrlInput.value.trim()) {
+      triggerImageUrlProcess(imageUrlInput.value);
+    }
+  });
 
   segBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1592,12 +2133,15 @@
 
   function openFilePicker() {
     // Inside a Chrome toolbar popup on macOS, <input type="file"> closes the popup before returning files.
-    // Delegate to SlimVidBridge's native macOS NSOpenPanel instead so files compress immediately from disk!
-    if (!isTabMode && bridgeConnected && bridgeReady) {
+    // Delegate to SlimVidBridge's native macOS NSOpenPanel instead so files process immediately from disk!
+    if (!isTabMode && bridgeConnected) {
+      const payload = activeMode === "image"
+        ? { mode: "image", preset: selectedImagePreset, model: selectedImageModel }
+        : { mode: "video", preset: selectedPreset };
       apiFetch("/api/pick-files", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ preset: selectedPreset })
+        body: JSON.stringify(payload)
       }).catch(() => {
         showBanner("Не удалось открыть выбор файлов.", "err");
       });
@@ -1668,25 +2212,43 @@
     }
   });
 
-  // Keyboard shortcuts inside Side Panel
+  // Direct ⌘V image paste anywhere in Popup / Tab
+  window.addEventListener("paste", (ev) => {
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    const items = Array.from(ev.clipboardData?.items || []);
+    const imgItem = items.find((it) => it.type && it.type.startsWith("image/"));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    ev.preventDefault();
+    setMode("image");
+    const ext = file.type.includes("jpeg") ? "jpg" : file.type.includes("webp") ? "webp" : "png";
+    const namedFile = new File([file], file.name || `clipboard_${Date.now()}.${ext}`, { type: file.type });
+    uploadAndProcessImage(namedFile, selectedImagePreset, selectedImageModel);
+  });
+
+  // Keyboard shortcuts inside Popup / Tab
   window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !compareModal.classList.contains("hidden")) {
+      ev.preventDefault();
+      closeCompareModal();
+      return;
+    }
     if (!(ev.metaKey || ev.ctrlKey)) return;
-    if (ev.key === "1") {
-      ev.preventDefault();
-      setPreset("balanced");
-    } else if (ev.key === "2") {
-      ev.preventDefault();
-      setPreset("maxQuality");
-    } else if (ev.key === "3") {
-      ev.preventDefault();
-      setPreset("webLightweight");
-    } else if (ev.key === "4") {
-      ev.preventDefault();
-      setPreset("audioMP3");
-    } else if (ev.key === "5") {
-      ev.preventDefault();
-      setPreset("audioM4A");
-    } else if (ev.key.toLowerCase() === "o") {
+    if (activeMode === "image") {
+      if (ev.key === "1") { ev.preventDefault(); setImagePreset("upscale2x"); return; }
+      if (ev.key === "2") { ev.preventDefault(); setImagePreset("upscale4x"); return; }
+      if (ev.key === "3") { ev.preventDefault(); setImagePreset("removeBackground"); return; }
+      if (ev.key === "4") { ev.preventDefault(); setImagePreset("compressImage"); return; }
+    } else {
+      if (ev.key === "1") { ev.preventDefault(); setPreset("balanced"); return; }
+      if (ev.key === "2") { ev.preventDefault(); setPreset("maxQuality"); return; }
+      if (ev.key === "3") { ev.preventDefault(); setPreset("webLightweight"); return; }
+      if (ev.key === "4") { ev.preventDefault(); setPreset("audioMP3"); return; }
+      if (ev.key === "5") { ev.preventDefault(); setPreset("audioM4A"); return; }
+    }
+    if (ev.key.toLowerCase() === "o") {
       ev.preventDefault();
       if (!pickFilesBtn.disabled) openFilePicker();
     } else if (ev.key.toLowerCase() === "k") {

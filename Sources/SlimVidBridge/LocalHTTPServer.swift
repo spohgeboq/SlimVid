@@ -1,6 +1,9 @@
+import CoreGraphics
 import Darwin
 import Foundation
+import ImageIO
 import SlimVidCore
+import UniformTypeIdentifiers
 
 final class LocalHTTPServer: @unchecked Sendable {
     let port: UInt16
@@ -162,6 +165,12 @@ final class LocalHTTPServer: @unchecked Sendable {
         case ("POST", "/api/compress"):
             handleUploadAndCompress(fd: fd, request: parsed, corsOrigin: corsOrigin)
 
+        case ("POST", "/api/image/process"):
+            handleUploadAndProcessImage(fd: fd, request: parsed, corsOrigin: corsOrigin)
+
+        case ("POST", "/api/image/process-url"):
+            handleWebImageProcess(fd: fd, request: parsed, corsOrigin: corsOrigin)
+
         case ("POST", "/api/download"):
             handleWebDownload(fd: fd, request: parsed, corsOrigin: corsOrigin)
 
@@ -222,15 +231,158 @@ final class LocalHTTPServer: @unchecked Sendable {
     private func handlePickLocalFiles(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
         let bodyData = readBoundedBody(fd: fd, request: request, maxBytes: 65_536)
         let reqDTO = bodyData.flatMap { try? JSONDecoder().decode(PickFilesRequestDTO.self, from: $0) }
-        let preset = CompressionPreset(rawValue: reqDTO?.preset ?? "") ?? .balanced
+        let mode = (reqDTO?.mode == "image") ? "image" : "video"
 
         // Respond immediately and run macOS NSOpenPanel asynchronously so Chrome popup doesn't block or time out.
         sendJSON(fd: fd, status: 202, statusText: "Accepted", body: #"{"ok":true}"#, corsOrigin: corsOrigin)
 
-        DispatchQueue.global(qos: .userInitiated).async { [state] in
-            let urls = MacOSActions.pickLocalVideoFiles()
-            guard !urls.isEmpty else { return }
-            _ = try? state.enqueueLocalFilesFromDisk(urls: urls, preset: preset)
+        if mode == "image" {
+            let imagePreset = ImageActionPreset(rawValue: reqDTO?.preset ?? "") ?? .upscale2x
+            let imageModel = UpscaleModel(rawValue: reqDTO?.model ?? "") ?? .photo
+            DispatchQueue.global(qos: .userInitiated).async { [state] in
+                let urls = MacOSActions.pickLocalFiles(mode: "image")
+                guard !urls.isEmpty else { return }
+                _ = try? state.enqueueLocalImagesFromDisk(urls: urls, preset: imagePreset, model: imageModel)
+            }
+        } else {
+            let preset = CompressionPreset(rawValue: reqDTO?.preset ?? "") ?? .balanced
+            DispatchQueue.global(qos: .userInitiated).async { [state] in
+                let urls = MacOSActions.pickLocalFiles(mode: "video")
+                guard !urls.isEmpty else { return }
+                _ = try? state.enqueueLocalFilesFromDisk(urls: urls, preset: preset)
+            }
+        }
+    }
+
+    // MARK: - Image Processing Endpoints
+
+    private func handleWebImageProcess(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        guard let bodyData = readBoundedBody(fd: fd, request: request, maxBytes: 1_048_576),
+              let payload = try? JSONDecoder().decode(ImageURLRequestDTO.self, from: bodyData) else {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: #"{"error":"Некорректный запрос обработки фото"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        do {
+            let dto = try state.enqueueWebImage(request: payload)
+            fputs("[SlimVidBridge] POST /api/image/process-url -> 202 id=\(dto.id) preset=\(payload.preset ?? "upscale2x") model=\(payload.model ?? "photo") url=\(payload.url)\n", stderr)
+            fflush(stderr)
+            sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
+        } catch {
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
+        }
+    }
+
+    private func handleUploadAndProcessImage(fd: Int32, request: ParsedHTTPRequest, corsOrigin: String?) {
+        guard let lengthStr = request.headers["content-length"],
+              let contentLength = Int64(lengthStr),
+              contentLength > 0 else {
+            sendJSON(fd: fd, status: 411, statusText: "Length Required", body: #"{"error":"Отсутствует Content-Length или пустой файл"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        let maxUploadBytes: Int64 = 200 * 1024 * 1024
+        guard contentLength <= maxUploadBytes else {
+            sendJSON(fd: fd, status: 413, statusText: "Payload Too Large", body: #"{"error":"Файл изображения слишком большой (> 200 МБ)"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        let rawFileName = request.headers["x-file-name"]?.removingPercentEncoding ?? "image.png"
+        let safeFileName = sanitizeFileName(rawFileName)
+        let ext = (safeFileName as NSString).pathExtension.lowercased()
+        let finalSafeName: String
+        if SupportedImageFormats.isSupportedExtension(ext) {
+            finalSafeName = safeFileName
+        } else if ext.isEmpty {
+            finalSafeName = "\(safeFileName).png"
+        } else {
+            sendJSON(
+                fd: fd,
+                status: 400,
+                statusText: "Bad Request",
+                body: #"{"error":"Неподдерживаемый формат фото. Используйте PNG, JPG, WEBP, HEIC, TIFF или BMP."}"#,
+                corsOrigin: corsOrigin
+            )
+            return
+        }
+
+        let preset = ImageActionPreset(rawValue: request.headers["x-image-preset"] ?? "") ?? .upscale2x
+        let model = UpscaleModel(rawValue: request.headers["x-image-model"] ?? "") ?? .photo
+
+        if request.headers["expect"]?.lowercased() == "100-continue" {
+            _ = writeAll(fd: fd, data: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+        }
+
+        let jobID = UUID()
+        try? FileManager.default.createDirectory(at: state.uploadsDirectory, withIntermediateDirectories: true)
+        let tempUploadURL = state.uploadsDirectory.appendingPathComponent("\(jobID.uuidString)_\(finalSafeName)")
+
+        guard FileManager.default.createFile(atPath: tempUploadURL.path(percentEncoded: false), contents: nil),
+              let handle = try? FileHandle(forWritingTo: tempUploadURL) else {
+            sendJSON(fd: fd, status: 500, statusText: "Internal Server Error", body: #"{"error":"Не удалось создать временный файл"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        var remaining = contentLength
+        var writeFailed = false
+
+        if !request.initialBody.isEmpty {
+            let sliceCount = Int(min(Int64(request.initialBody.count), remaining))
+            do {
+                try handle.write(contentsOf: request.initialBody.prefix(sliceCount))
+                remaining -= Int64(sliceCount)
+            } catch {
+                writeFailed = true
+            }
+        }
+
+        let chunkSize = 262_144
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        while remaining > 0 && !writeFailed {
+            let toRead = Int(min(Int64(chunkSize), remaining))
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                writeFailed = true
+                break
+            }
+            if n == 0 {
+                writeFailed = true
+                break
+            }
+            do {
+                try handle.write(contentsOf: buffer[0..<n])
+                remaining -= Int64(n)
+            } catch {
+                writeFailed = true
+                break
+            }
+        }
+
+        try? handle.close()
+
+        guard !writeFailed && remaining == 0 else {
+            try? FileManager.default.removeItem(at: tempUploadURL)
+            sendJSON(fd: fd, status: 400, statusText: "Bad Request", body: #"{"error":"Загрузка изображения была прервана"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        do {
+            let dto = try state.enqueueUploadedImage(
+                jobID: jobID,
+                originalFileName: finalSafeName,
+                uploadTempURL: tempUploadURL,
+                preset: preset,
+                model: model
+            )
+            sendJSON(fd: fd, status: 202, statusText: "Accepted", encodable: dto, corsOrigin: corsOrigin)
+        } catch {
+            try? FileManager.default.removeItem(at: tempUploadURL)
+            sendJSON(fd: fd, status: 503, statusText: "Service Unavailable", body: errorJSON(error.localizedDescription), corsOrigin: corsOrigin)
         }
     }
 
@@ -346,6 +498,24 @@ final class LocalHTTPServer: @unchecked Sendable {
             return
         }
 
+        if request.method == "GET", parts.count == 2, parts[1] == "preview" {
+            if let url = state.outputURL(forJobID: parts[0]) {
+                streamStaticFile(fd: fd, url: url, corsOrigin: corsOrigin)
+            } else {
+                sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Превью не найдено"}"#, corsOrigin: corsOrigin)
+            }
+            return
+        }
+
+        if request.method == "GET", parts.count == 2, parts[1] == "original" {
+            if let url = state.originalCompareURL(forJobID: parts[0]) {
+                streamStaticFile(fd: fd, url: url, corsOrigin: corsOrigin)
+            } else {
+                sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Оригинал не найден"}"#, corsOrigin: corsOrigin)
+            }
+            return
+        }
+
         guard request.method == "POST", parts.count == 2 else {
             sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Not found"}"#, corsOrigin: corsOrigin)
             return
@@ -435,13 +605,7 @@ final class LocalHTTPServer: @unchecked Sendable {
         let length = endByte - startByte + 1
         let statusLine = isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
         let encodedName = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video_compressed.mp4"
-        let contentType: String = {
-            switch url.pathExtension.lowercased() {
-            case "mp3": return "audio/mpeg"
-            case "m4a": return "audio/mp4"
-            default: return "video/mp4"
-            }
-        }()
+        let contentType = Self.mimeType(for: url)
 
         var header = statusLine
         header += "Content-Type: \(contentType)\r\n"
@@ -755,7 +919,7 @@ final class LocalHTTPServer: @unchecked Sendable {
         if let corsOrigin {
             header += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
             header += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-            header += "Access-Control-Allow-Headers: Content-Type, X-SlimVid-Token, X-File-Name, X-Preset, X-Job-Kind, X-Save-To-Downloads, Range\r\n"
+            header += "Access-Control-Allow-Headers: Content-Type, X-SlimVid-Token, X-File-Name, X-Preset, X-Image-Preset, X-Image-Model, X-Job-Kind, X-Save-To-Downloads, Range\r\n"
             header += "Access-Control-Expose-Headers: X-Total-Size, X-Output-File-Name, Content-Range\r\n"
             header += "Access-Control-Max-Age: 86400\r\n"
             header += "Vary: Origin\r\n"
@@ -765,6 +929,87 @@ final class LocalHTTPServer: @unchecked Sendable {
         var packet = Data(header.utf8)
         packet.append(body)
         _ = writeAll(fd: fd, data: packet)
+    }
+
+    private static func mimeType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "heic", "heif": return "image/heic"
+        case "avif": return "image/avif"
+        case "bmp": return "image/bmp"
+        case "tiff", "tif": return "image/tiff"
+        default: return "video/mp4"
+        }
+    }
+
+    private func streamStaticFile(fd: Int32, url: URL, corsOrigin: String?) {
+        let path = url.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: path) else {
+            sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Файл не найден"}"#, corsOrigin: corsOrigin)
+            return
+        }
+
+        // Browser <img> cannot render HEIC/TIFF directly; convert on-the-fly to JPEG for crisp Before/After preview!
+        let ext = url.pathExtension.lowercased()
+        if ["heic", "heif", "tiff", "tif"].contains(ext),
+           let cgImage = try? ImageInspector.loadOrientedCGImage(from: url),
+           let jpegData = Self.encodeBrowserJPEG(cgImage: cgImage) {
+            sendRawResponse(
+                fd: fd,
+                status: 200,
+                statusText: "OK",
+                contentType: "image/jpeg",
+                body: jpegData,
+                corsOrigin: corsOrigin
+            )
+            return
+        }
+
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
+              totalSize > 0,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            sendJSON(fd: fd, status: 404, statusText: "Not Found", body: #"{"error":"Файл не найден"}"#, corsOrigin: corsOrigin)
+            return
+        }
+        defer { try? handle.close() }
+
+        let contentType = Self.mimeType(for: url)
+        var header = "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(contentType)\r\n"
+        header += "Content-Length: \(totalSize)\r\n"
+        header += "Cache-Control: private, max-age=3600\r\n"
+        header += "Connection: close\r\n"
+        if let corsOrigin {
+            header += "Access-Control-Allow-Origin: \(corsOrigin)\r\n"
+            header += "Vary: Origin\r\n"
+        }
+        header += "\r\n"
+
+        guard writeAll(fd: fd, data: Data(header.utf8)) else { return }
+
+        var remaining = totalSize
+        while remaining > 0 {
+            let toRead = Int(min(Int64(262_144), remaining))
+            guard let chunk = try? handle.read(upToCount: toRead), !chunk.isEmpty else { break }
+            if !writeAll(fd: fd, data: chunk) { break }
+            remaining -= Int64(chunk.count)
+        }
+    }
+
+    private static func encodeBrowserJPEG(cgImage: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 
     private func writeAll(fd: Int32, data: Data) -> Bool {

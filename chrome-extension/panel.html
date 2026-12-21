@@ -12,9 +12,16 @@
   <div id="app" class="app">
     <header class="header">
       <div class="header-top">
-        <div class="brand">
-          <img src="icons/icon32.png" alt="SlimVid" class="brand-icon" />
-          <span class="brand-title">SlimVid</span>
+        <div class="brand-group">
+          <div class="brand">
+            <img src="icons/icon32.png" alt="SlimVid" class="brand-icon" />
+            <span class="brand-title">SlimVid</span>
+          </div>
+
+          <div class="mode-switch" role="tablist" aria-label="Режим работы">
+            <button type="button" class="mode-btn active" data-mode="video" role="tab" aria-selected="true">Видео</button>
+            <button type="button" class="mode-btn" data-mode="image" role="tab" aria-selected="false">Фото</button>
+          </div>
         </div>
 
         <div class="header-right">
@@ -33,71 +40,117 @@
         </div>
       </div>
 
-      <div class="segmented" role="tablist" aria-label="Пресет сжатия">
-        <button class="seg-btn active" data-preset="balanced" role="tab" aria-selected="true">Баланс</button>
-        <button class="seg-btn" data-preset="maxQuality" role="tab" aria-selected="false">Макс.</button>
-        <button class="seg-btn" data-preset="webLightweight" role="tab" aria-selected="false">Лёгкое</button>
-        <button class="seg-btn" data-preset="audio" role="tab" aria-selected="false">Звук</button>
-      </div>
+      <!-- VIDEO CONTROLS -->
+      <div id="video-controls" class="mode-controls">
+        <div class="segmented" role="tablist" aria-label="Пресет сжатия">
+          <button class="seg-btn active" data-preset="balanced" role="tab" aria-selected="true">Баланс</button>
+          <button class="seg-btn" data-preset="maxQuality" role="tab" aria-selected="false">Макс.</button>
+          <button class="seg-btn" data-preset="webLightweight" role="tab" aria-selected="false">Лёгкое</button>
+          <button class="seg-btn" data-preset="audio" role="tab" aria-selected="false">Звук</button>
+        </div>
 
-      <div class="preset-meta-row">
-        <p id="preset-subtitle" class="preset-subtitle">Родное разрешение и FPS · CRF 24 · как оригинал</p>
-        <div id="audio-fmt-toggle" class="audio-fmt-toggle hidden" role="group" aria-label="Формат аудио">
-          <button type="button" class="audio-fmt-btn active" data-audio-preset="audioMP3">MP3</button>
-          <button type="button" class="audio-fmt-btn" data-audio-preset="audioM4A">M4A</button>
+        <div class="preset-meta-row">
+          <p id="preset-subtitle" class="preset-subtitle">Родное разрешение и FPS · CRF 24 · как оригинал</p>
+          <div id="audio-fmt-toggle" class="audio-fmt-toggle hidden" role="group" aria-label="Формат аудио">
+            <button type="button" class="audio-fmt-btn active" data-audio-preset="audioMP3">MP3</button>
+            <button type="button" class="audio-fmt-btn" data-audio-preset="audioM4A">M4A</button>
+          </div>
+        </div>
+
+        <!-- Web Video Download Strip -->
+        <div class="web-dl-box">
+          <div class="web-dl-row">
+            <button id="download-tab-btn" class="btn btn-primary btn-sm web-dl-main"
+              title="Скачать видео с текущей вкладки (⌥⇧S)">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                <path d="M8 2.5V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.6"
+                  stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span id="download-tab-label">С вкладки</span>
+              <kbd class="kbd-inline">⌥⇧S</kbd>
+            </button>
+
+            <form id="url-form" class="url-form">
+              <input id="url-input" type="url" class="url-input" placeholder="или вставьте ссылку…" autocomplete="off"
+                spellcheck="false" />
+              <button id="url-submit-btn" type="submit" class="btn btn-secondary btn-sm url-go"
+                title="Скачать по ссылке">↓</button>
+            </form>
+          </div>
+
+          <div class="timecode-row"
+            title="Оставьте пустым для полного видео. Понимает 01:15, 1.15, 1м 15с, +30с и диапазон 01:15-01:45. Сбрасывается после скачивания.">
+            <span class="time-label">Отрезок</span>
+            <input id="time-start" type="text" class="time-input" placeholder="00:00" maxlength="24" autocomplete="off"
+              spellcheck="false" aria-label="Начало отрезка" />
+            <span class="time-sep">–</span>
+            <input id="time-end" type="text" class="time-input" placeholder="конец" maxlength="16" autocomplete="off"
+              spellcheck="false" aria-label="Конец отрезка" />
+            <button id="time-clear-btn" type="button" class="time-clear hidden"
+              title="Сбросить отрезок (скачать всё видео)" aria-label="Сбросить отрезок">×</button>
+            <span id="time-hint" class="time-hint">весь ролик</span>
+          </div>
+
+          <div id="time-smart-row" class="time-smart-row hidden">
+            <button id="smart-from-now" type="button" class="smart-chip"
+              title="Поставить начало отрезка на текущую секунду в плеере">От 00:00</button>
+            <button id="smart-plus-30" type="button" class="smart-chip"
+              title="Вырезать 30 секунд от текущей позиции (или добавить +30с к концу)">+30с</button>
+            <button id="smart-to-now" type="button" class="smart-chip"
+              title="Поставить конец отрезка на текущую секунду в плеере">До 00:00</button>
+            <span id="player-clock" class="player-clock"></span>
+          </div>
+
+          <label id="auto-compress-dl-row" class="mini-check"
+            title="Сразу сжимать скачанное видео выбранным пресетом (горячая клавиша ⌥⇧C всегда скачивает и сжимает)">
+            <input id="auto-compress-dl" type="checkbox" />
+            <span id="auto-compress-dl-label">Сжимать сразу после скачивания</span>
+            <kbd class="kbd-muted">⌥⇧C</kbd>
+          </label>
         </div>
       </div>
 
-      <!-- Web Video Download Strip -->
-      <div class="web-dl-box">
-        <div class="web-dl-row">
-          <button id="download-tab-btn" class="btn btn-primary btn-sm web-dl-main"
-            title="Скачать видео с текущей вкладки (⌥⇧S)">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
-              <path d="M8 2.5V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.6"
-                stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span id="download-tab-label">С вкладки</span>
-            <kbd class="kbd-inline">⌥⇧S</kbd>
-          </button>
-
-          <form id="url-form" class="url-form">
-            <input id="url-input" type="url" class="url-input" placeholder="или вставьте ссылку…" autocomplete="off"
-              spellcheck="false" />
-            <button id="url-submit-btn" type="submit" class="btn btn-secondary btn-sm url-go"
-              title="Скачать по ссылке">↓</button>
-          </form>
+      <!-- PHOTO CONTROLS -->
+      <div id="photo-controls" class="mode-controls hidden">
+        <div class="segmented" role="tablist" aria-label="Режим обработки фото">
+          <button class="photo-seg-btn active" data-image-preset="upscale2x" role="tab" aria-selected="true">2× AI</button>
+          <button class="photo-seg-btn" data-image-preset="upscale4x" role="tab" aria-selected="false">4× AI</button>
+          <button class="photo-seg-btn" data-image-preset="removeBackground" role="tab" aria-selected="false">Без фона</button>
+          <button class="photo-seg-btn" data-image-preset="compressImage" role="tab" aria-selected="false">Сжать</button>
         </div>
 
-        <div class="timecode-row"
-          title="Оставьте пустым для полного видео. Понимает 01:15, 1.15, 1м 15с, +30с и диапазон 01:15-01:45. Сбрасывается после скачивания.">
-          <span class="time-label">Отрезок</span>
-          <input id="time-start" type="text" class="time-input" placeholder="00:00" maxlength="24" autocomplete="off"
-            spellcheck="false" aria-label="Начало отрезка" />
-          <span class="time-sep">–</span>
-          <input id="time-end" type="text" class="time-input" placeholder="конец" maxlength="16" autocomplete="off"
-            spellcheck="false" aria-label="Конец отрезка" />
-          <button id="time-clear-btn" type="button" class="time-clear hidden"
-            title="Сбросить отрезок (скачать всё видео)" aria-label="Сбросить отрезок">×</button>
-          <span id="time-hint" class="time-hint">весь ролик</span>
+        <div class="preset-meta-row">
+          <p id="photo-preset-subtitle" class="preset-subtitle">AI-увеличение 2× · чёткие детали без мыла</p>
+          <div id="photo-model-toggle" class="audio-fmt-toggle" role="group" aria-label="AI модель">
+            <button type="button" class="model-btn active" data-model="photo" title="UltraSharp 4× — фото, портреты, товары">Фото</button>
+            <button type="button" class="model-btn" data-model="artUI" title="Digital Art 4× — скриншоты, иллюстрации, текст">Арт·UI</button>
+          </div>
         </div>
 
-        <div id="time-smart-row" class="time-smart-row hidden">
-          <button id="smart-from-now" type="button" class="smart-chip"
-            title="Поставить начало отрезка на текущую секунду в плеере">От 00:00</button>
-          <button id="smart-plus-30" type="button" class="smart-chip"
-            title="Вырезать 30 секунд от текущей позиции (или добавить +30с к концу)">+30с</button>
-          <button id="smart-to-now" type="button" class="smart-chip"
-            title="Поставить конец отрезка на текущую секунду в плеере">До 00:00</button>
-          <span id="player-clock" class="player-clock"></span>
-        </div>
+        <div class="web-dl-box">
+          <div class="web-dl-row">
+            <button id="paste-image-btn" type="button" class="btn btn-primary btn-sm web-dl-main"
+              title="Обработать картинку из буфера обмена (⌘V)">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                <path d="M5.5 3.5H4C3.45 3.5 3 3.95 3 4.5V13C3 13.55 3.45 14 4 14H12C12.55 14 13 13.55 13 13V4.5C13 3.95 12.55 3.5 12 3.5H10.5M6 2.5H10C10.28 2.5 10.5 2.72 10.5 3V4.5C10.5 4.78 10.28 5 10 5H6C5.72 5 5.5 4.78 5.5 4.5V3C5.5 2.72 5.72 2.5 6 2.5Z"
+                  stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>Из буфера</span>
+              <kbd class="kbd-inline">⌘V</kbd>
+            </button>
 
-        <label id="auto-compress-dl-row" class="mini-check"
-          title="Сразу сжимать скачанное видео выбранным пресетом (горячая клавиша ⌥⇧C всегда скачивает и сжимает)">
-          <input id="auto-compress-dl" type="checkbox" />
-          <span id="auto-compress-dl-label">Сжимать сразу после скачивания</span>
-          <kbd class="kbd-muted">⌥⇧C</kbd>
-        </label>
+            <form id="image-url-form" class="url-form">
+              <input id="image-url-input" type="url" class="url-input" placeholder="или ссылка на фото…" autocomplete="off"
+                spellcheck="false" />
+              <button id="image-url-submit-btn" type="submit" class="btn btn-secondary btn-sm url-go"
+                title="Скачать и обработать фото по ссылке">↑</button>
+            </form>
+          </div>
+
+          <div class="photo-tip-row">
+            <span>ПКМ по любой картинке на сайте → <strong>SlimVid: Улучшить 2× / 4×</strong></span>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -121,9 +174,9 @@
         <div class="empty-card">
           <img src="icons/icon128.png" alt="SlimVid" class="empty-brand-icon" />
           <h1 id="empty-title" class="empty-title">Перетащите видео сюда</h1>
-          <p class="empty-sub">MOV, MP4, M4V, MKV, WEBM · видео и звук</p>
+          <p id="empty-sub" class="empty-sub">MOV, MP4, M4V, MKV, WEBM · видео и звук</p>
           <button id="pick-files-btn" class="btn btn-primary">Выбрать файлы…</button>
-          <p class="empty-hint">
+          <p id="empty-hint" class="empty-hint">
             <strong>⌥⇧S</strong> скачать · <strong>⌥⇧C</strong> сжать · отрезок по таймкодам.<br />
             Отправка в Telegram / Notion сжимается на лету.
           </p>
@@ -135,7 +188,7 @@
         <div class="queue-toolbar">
           <div class="queue-toolbar-left">
             <button id="add-more-btn" class="btn btn-secondary btn-sm">+ Файлы…</button>
-            <span class="toolbar-hint">или перетащите ещё</span>
+            <span id="toolbar-hint" class="toolbar-hint">или перетащите ещё</span>
           </div>
           <span id="queue-counter" class="queue-counter"></span>
         </div>
@@ -147,7 +200,7 @@
     <footer class="footer">
       <div class="footer-switches">
         <label class="switch-row"
-          title="Автоматически копировать каждое скачанное и сжатое видео в буфер обмена (сразу жмите ⌘V в Telegram, Notion, Finder)">
+          title="Автоматически копировать каждый готовый файл в буфер обмена (сразу жмите ⌘V в Telegram, Notion, Finder)">
           <input id="auto-copy-toggle" type="checkbox" class="switch-input" checked />
           <span class="switch-track"></span>
           <span class="switch-label">Автокопировать (⌘V)</span>
@@ -193,7 +246,43 @@
       </div>
     </div>
 
-    <input id="file-input" type="file" multiple accept=".mov,.mp4,.m4v,.mkv,.webm,video/*" class="sr-only" />
+    <!-- Before / After Comparison Modal -->
+    <div id="compare-modal" class="compare-modal hidden" role="dialog" aria-modal="true" aria-label="Сравнение До и После">
+      <div class="compare-header">
+        <div class="compare-meta">
+          <strong id="compare-title" class="compare-title">Сравнение</strong>
+          <span id="compare-sub" class="compare-sub"></span>
+        </div>
+        <div class="compare-header-actions">
+          <button id="compare-zoom-btn" type="button" class="btn btn-secondary btn-sm" title="Переключить масштаб">1×</button>
+          <button id="compare-close-btn" type="button" class="icon-btn" title="Закрыть (Esc)" aria-label="Закрыть">×</button>
+        </div>
+      </div>
+
+      <div id="compare-stage" class="compare-stage">
+        <div id="compare-canvas" class="compare-canvas">
+          <img id="compare-after-img" class="compare-img" alt="После" draggable="false" />
+          <img id="compare-before-img" class="compare-img compare-before" alt="До" draggable="false" />
+          <div id="compare-divider" class="compare-divider">
+            <div class="compare-handle" aria-hidden="true">↔</div>
+          </div>
+          <span id="compare-label-before" class="compare-tag left">До</span>
+          <span id="compare-label-after" class="compare-tag right">После</span>
+        </div>
+      </div>
+
+      <div class="compare-footer">
+        <input id="compare-range" type="range" min="0" max="100" value="50" class="compare-range" aria-label="Ползунок сравнения" />
+        <div class="compare-footer-btns">
+          <button id="compare-copy-btn" type="button" class="btn btn-primary btn-sm">Копировать ⌘V</button>
+          <button id="compare-finder-btn" type="button" class="btn btn-secondary btn-sm">В Finder</button>
+        </div>
+      </div>
+    </div>
+
+    <input id="file-input" type="file" multiple
+      accept=".mov,.mp4,.m4v,.mkv,.webm,.png,.jpg,.jpeg,.webp,.heic,.heif,.bmp,.tiff,.tif,.avif,video/*,image/*"
+      class="sr-only" />
   </div>
 
   <script src="bridge_config.js"></script>

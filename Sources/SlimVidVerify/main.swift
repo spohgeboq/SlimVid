@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import SlimVidCore
+import UniformTypeIdentifiers
 
 struct TestFailure: Error, CustomStringConvertible {
     let description: String
@@ -118,6 +121,59 @@ final class ProgressRecorder: @unchecked Sendable {
     var updates: [ProgressUpdate] { lock.withLock { _updates } }
 }
 
+final class ImageProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _updates: [ImageProgressUpdate] = []
+    func record(_ update: ImageProgressUpdate) { lock.withLock { _updates.append(update) } }
+    var updates: [ImageProgressUpdate] { lock.withLock { _updates } }
+}
+
+func generateTestPNG(at url: URL, width: Int, height: Int, transparentBorder: Bool = false) throws {
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        throw TestFailure(description: "Failed to allocate CGContext")
+    }
+
+    if transparentBorder {
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+    } else {
+        ctx.setFillColor(red: 0.94, green: 0.96, blue: 0.99, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    }
+
+    // Draw rich textured foreground object in center so both AI upscaler and Vision foreground mask have clear subject.
+    let cx = CGFloat(width) * 0.5
+    let cy = CGFloat(height) * 0.5
+    let r = min(CGFloat(width), CGFloat(height)) * 0.30
+    ctx.setFillColor(red: 0.14, green: 0.38, blue: 0.85, alpha: 1.0)
+    ctx.fillEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+
+    ctx.setFillColor(red: 0.98, green: 0.62, blue: 0.18, alpha: 1.0)
+    ctx.fill(CGRect(x: cx - r * 0.45, y: cy - r * 0.45, width: r * 0.9, height: r * 0.9))
+
+    // Add fine stripes for detail & non-trivial PNG entropy
+    ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.85)
+    ctx.setLineWidth(2)
+    for step in stride(from: -r * 0.4, through: r * 0.4, by: 8) {
+        ctx.move(to: CGPoint(x: cx - r * 0.4, y: cy + step))
+        ctx.addLine(to: CGPoint(x: cx + r * 0.4, y: cy + step))
+    }
+    ctx.strokePath()
+
+    guard let cgImage = ctx.makeImage() else {
+        throw TestFailure(description: "Failed to create CGImage")
+    }
+    try ImageInspector.write(cgImage: cgImage, to: url, type: .png)
+}
+
 @main
 struct SlimVidVerify {
     static func main() async {
@@ -129,7 +185,11 @@ struct SlimVidVerify {
             ("5. E2E Balanced (CRF 24): odd 2561x1441 60fps silent .mov with Cyrillic + NBSP", testE2EBalancedSilentOddRetina),
             ("6. E2E Audio + Web/Telegram preset (downscale 2560->1920 @ <=30fps & no-upscale 720p@24fps)", testE2EAudioAndWebLightweight),
             ("7. E2E Cancellation cleans up temporary file", testE2ECancellationCleanup),
-            ("8. E2E Audio-only extraction (MP3 / M4A) & silent-video guard", testE2EAudioOnlyExtraction)
+            ("8. E2E Audio-only extraction (MP3 / M4A) & silent-video guard", testE2EAudioOnlyExtraction),
+            ("9. ImageUpscalerLocator finds upscayl-bin + UltraSharp & DigitalArt models", testImageUpscalerLocator),
+            ("10. E2E AI Image Upscale 2x (Photo) & 4x (Art/UI) + Cyrillic + collision check", testE2EImageUpscale),
+            ("11. E2E Apple Vision Background Removal produces transparent PNG", testE2EBackgroundRemoval),
+            ("12. E2E Smart Image Compression (opaque JPG savings + transparent PNG preservation)", testE2EImageCompression)
         ]
 
         var passed = 0
@@ -520,5 +580,152 @@ struct SlimVidVerify {
         }
 
         print("   Extracted MP3 (\(SlimVidFormatters.fileSize(mp3Res.compressedSizeBytes)), \(mp3Meta.summaryLine)) & M4A (\(SlimVidFormatters.fileSize(m4aRes.compressedSizeBytes)), \(m4aMeta.summaryLine)) + verified silent guard")
+    }
+
+    static func testImageUpscalerLocator() async throws {
+        let inst = try ImageUpscalerLocator.locate()
+        try expect(FileManager.default.isExecutableFile(atPath: inst.binaryURL.path(percentEncoded: false)), "upscayl-bin must be executable")
+        try expect(inst.availableModels.contains(.photo), "Expected ultrasharp-4x (photo) model")
+        try expect(inst.availableModels.contains(.artUI), "Expected digital-art-4x (artUI) model")
+        print("   Upscaler: \(inst.binaryURL.path) · models: \(inst.availableModels.map(\.modelName).joined(separator: ", "))")
+    }
+
+    static func testE2EImageUpscale() async throws {
+        let upscaler = try ImageUpscalerLocator.locate()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SlimVidE2E-Upscale-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let inputURL = tempDir.appendingPathComponent("Фото\u{00A0}теста — 2026.png")
+        try generateTestPNG(at: inputURL, width: 200, height: 150)
+
+        let meta = try ImageInspector.inspect(url: inputURL)
+        try expectEqual(meta.width, 200)
+        try expectEqual(meta.height, 150)
+
+        let runner = ImageProcessorRunner()
+        let rec2x = ImageProgressRecorder()
+        let res2x = try await runner.process(
+            jobID: UUID(),
+            inputURL: inputURL,
+            metadata: meta,
+            preset: .upscale2x,
+            model: .photo,
+            upscaler: upscaler
+        ) { rec2x.record($0) }
+
+        try expectEqual(res2x.outputURL.lastPathComponent, "Фото\u{00A0}теста — 2026_upscaled_2x.png")
+        try expectEqual(res2x.outputWidth, 400)
+        try expectEqual(res2x.outputHeight, 300)
+        try expect(!rec2x.updates.isEmpty, "Expected progress updates during 2x upscale")
+        try expect(FileManager.default.fileExists(atPath: inputURL.path(percentEncoded: false)), "Original must remain untouched")
+
+        // Second 2x run should collide cleanly to _upscaled_2x_2.png
+        let res2xSecond = try await runner.process(
+            jobID: UUID(),
+            inputURL: inputURL,
+            metadata: meta,
+            preset: .upscale2x,
+            model: .photo,
+            upscaler: upscaler
+        ) { _ in }
+        try expectEqual(res2xSecond.outputURL.lastPathComponent, "Фото\u{00A0}теста — 2026_upscaled_2x_2.png")
+
+        // 4x Art / UI model
+        let res4x = try await runner.process(
+            jobID: UUID(),
+            inputURL: inputURL,
+            metadata: meta,
+            preset: .upscale4x,
+            model: .artUI,
+            upscaler: upscaler
+        ) { _ in }
+        try expectEqual(res4x.outputURL.lastPathComponent, "Фото\u{00A0}теста — 2026_upscaled_4x.png")
+        try expectEqual(res4x.outputWidth, 800)
+        try expectEqual(res4x.outputHeight, 600)
+
+        print("   2× Photo: \(res2x.dimensionsTransitionText) (\(String(format: "%.2f", res2x.elapsedSeconds))s) · 4× Art/UI: \(res4x.dimensionsTransitionText) (\(String(format: "%.2f", res4x.elapsedSeconds))s)")
+    }
+
+    static func testE2EBackgroundRemoval() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SlimVidE2E-RemoveBG-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Use the project's real high-contrast AppIconSource.png or fallback synthetic subject
+        let projectIcon = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/AppIconSource.png")
+        let inputURL = tempDir.appendingPathComponent("Объект теста.png")
+        if FileManager.default.fileExists(atPath: projectIcon.path(percentEncoded: false)) {
+            try FileManager.default.copyItem(at: projectIcon, to: inputURL)
+        } else {
+            try generateTestPNG(at: inputURL, width: 512, height: 512)
+        }
+
+        let meta = try ImageInspector.inspect(url: inputURL)
+        let runner = ImageProcessorRunner()
+        let res = try await runner.process(
+            jobID: UUID(),
+            inputURL: inputURL,
+            metadata: meta,
+            preset: .removeBackground
+        ) { _ in }
+
+        try expectEqual(res.outputURL.lastPathComponent, "Объект теста_nobg.png")
+        try expectEqual(res.outputWidth, meta.width)
+        try expectEqual(res.outputHeight, meta.height)
+        let outCG = try ImageInspector.loadOrientedCGImage(from: res.outputURL)
+        try expect(ImageInspector.hasRealTransparency(cgImage: outCG), "Expected real transparent background pixels in _nobg.png")
+        print("   Vision RemoveBG: \(res.outputDimensionsText) · PNG \(SlimVidFormatters.fileSize(res.outputSizeBytes)) (\(String(format: "%.2f", res.elapsedSeconds))s)")
+    }
+
+    static func testE2EImageCompression() async throws {
+        let binaries = try FFmpegLocator.locate()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SlimVidE2E-ImgCompress-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1) Heavy opaque photographic PNG (AppIconSource.png) -> compressed crisp JPG with huge savings
+        let opaqueURL = tempDir.appendingPathComponent("Скриншот Retina.png")
+        let projectIcon = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/AppIconSource.png")
+        if FileManager.default.fileExists(atPath: projectIcon.path(percentEncoded: false)) {
+            try FileManager.default.copyItem(at: projectIcon, to: opaqueURL)
+        } else {
+            try generateTestPNG(at: opaqueURL, width: 1280, height: 720)
+        }
+
+        let opaqueMeta = try ImageInspector.inspect(url: opaqueURL)
+        let runner = ImageProcessorRunner()
+        let opaqueRes = try await runner.process(
+            jobID: UUID(),
+            inputURL: opaqueURL,
+            metadata: opaqueMeta,
+            preset: .compressImage,
+            ffmpegURL: binaries.ffmpegURL
+        ) { _ in }
+
+        try expectEqual(opaqueRes.outputURL.lastPathComponent, "Скриншот Retina_compressed.jpg")
+        try expect(opaqueRes.outputSizeBytes < opaqueRes.originalSizeBytes, "Expected compressed JPG smaller than raw PNG")
+
+        // 2) Transparent PNG must remain transparent PNG
+        let alphaURL = tempDir.appendingPathComponent("Логотип прозрачный.png")
+        try generateTestPNG(at: alphaURL, width: 400, height: 400, transparentBorder: true)
+        let alphaMeta = try ImageInspector.inspect(url: alphaURL)
+        let alphaRes = try await runner.process(
+            jobID: UUID(),
+            inputURL: alphaURL,
+            metadata: alphaMeta,
+            preset: .compressImage,
+            ffmpegURL: binaries.ffmpegURL
+        ) { _ in }
+        try expectEqual(alphaRes.outputURL.lastPathComponent, "Логотип прозрачный_compressed.png")
+        let outAlphaCG = try ImageInspector.loadOrientedCGImage(from: alphaRes.outputURL)
+        try expect(ImageInspector.hasRealTransparency(cgImage: outAlphaCG), "Expected preserved transparency in compressed PNG")
+
+        print("   Opaque PNG->JPG: \(SlimVidFormatters.fileSize(opaqueRes.originalSizeBytes)) → \(SlimVidFormatters.fileSize(opaqueRes.outputSizeBytes)) (\(opaqueRes.formattedChangeBadge)) · Transparent PNG preserved")
     }
 }
